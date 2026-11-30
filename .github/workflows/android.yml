@@ -128,34 +128,143 @@ jobs:
           }
           EOF
 
-      - name: Fix package paths & remove duplicate models
+      - name: Fix package paths & sync AboutActivity
         run: |
           mkdir -p app/src/main/java/com/mastiwul/brosursales/auth
           mkdir -p app/src/main/java/com/mastiwul/brosursales/about
           mkdir -p app/src/main/java/com/mastiwul/brosursales/model
           mkdir -p app/src/main/java/com/mastiwul/brosursales/excel
-          mkdir -p app/src/main/res
+          mkdir -p app/src/main/res/layout
 
-          [ -f AboutActivity.kt ] && mv AboutActivity.kt app/src/main/java/com/mastiwul/brosursales/about/
-          [ -f LoginActivity.kt ] && mv LoginActivity.kt app/src/main/java/com/mastiwul/brosursales/auth/
-          [ -f SessionManager.kt ] && mv SessionManager.kt app/src/main/java/com/mastiwul/brosursales/auth/
+          [ -f LoginActivity.kt ] && mv -f LoginActivity.kt app/src/main/java/com/mastiwul/brosursales/auth/
+          [ -f SessionManager.kt ] && mv -f SessionManager.kt app/src/main/java/com/mastiwul/brosursales/auth/
           [ -d res ] && cp -rn res/* app/src/main/res/
 
+          # Hapus BrochureModels.kt jika ProductItem.kt sudah ada
           if [ -f app/src/main/java/com/mastiwul/brosursales/model/ProductItem.kt ]; then
             rm -f BrochureModels.kt app/src/main/java/com/mastiwul/brosursales/model/BrochureModels.kt
           elif [ -f BrochureModels.kt ]; then
-            mv BrochureModels.kt app/src/main/java/com/mastiwul/brosursales/model/
+            mv -f BrochureModels.kt app/src/main/java/com/mastiwul/brosursales/model/
           fi
 
+          # Pindahkan ExcelBrochureManager.kt ke excel/ dan paksa baris package-nya sesuai
           FOUND_EXCEL=$(find . -maxdepth 8 -name "ExcelBrochureManager.kt" | head -n 1)
           if [ -n "$FOUND_EXCEL" ]; then
             TARGET_EXCEL="app/src/main/java/com/mastiwul/brosursales/excel/ExcelBrochureManager.kt"
             if [ "$FOUND_EXCEL" != "./$TARGET_EXCEL" ] && [ "$FOUND_EXCEL" != "$TARGET_EXCEL" ]; then
-              mv "$FOUND_EXCEL" "$TARGET_EXCEL"
+              mv -f "$FOUND_EXCEL" "$TARGET_EXCEL"
             fi
             sed -i 's/\r$//' "$TARGET_EXCEL"
-            sed -i 's/^package com\.mastiwul\.brosursales$/package com.mastiwul.brosursales.excel/' "$TARGET_EXCEL"
+            if grep -q "^[[:space:]]*package[[:space:]]" "$TARGET_EXCEL"; then
+              sed -i 's/^[[:space:]]*package[[:space:]].*/package com.mastiwul.brosursales.excel/' "$TARGET_EXCEL"
+            else
+              sed -i '1i package com.mastiwul.brosursales.excel' "$TARGET_EXCEL"
+            fi
           fi
+
+          # Sinkronkan activity_about.xml dan AboutActivity.kt agar ID view cocok
+          cat << 'EOF' > app/src/main/res/layout/activity_about.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#F8FAFC"
+              android:padding="16dp">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:background="#FFFFFF"
+                  android:orientation="vertical"
+                  android:padding="18dp">
+
+                  <Button
+                      android:id="@+id/btnBack"
+                      style="@style/Widget.MaterialComponents.Button.TextButton"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="← Kembali" />
+
+                  <TextView
+                      android:id="@+id/tvAppName"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="4dp"
+                      android:text="Brosur On The Go"
+                      android:textColor="#1E3A5F"
+                      android:textSize="22sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:id="@+id/tvOwner"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:text="Developer / Owner: MasTiwul"
+                      android:textColor="#0F172A"
+                      android:textSize="14sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:id="@+id/tvVersion"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="4dp"
+                      android:text="Versi: 1.0"
+                      android:textColor="#475569"
+                      android:textSize="13sp" />
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="16dp"
+                      android:text="CHANGELOG"
+                      android:textColor="#1E3A5F"
+                      android:textSize="14sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:id="@+id/tvChangelog"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="6dp"
+                      android:textColor="#334155"
+                      android:textSize="13sp" />
+              </LinearLayout>
+          </ScrollView>
+          EOF
+
+          rm -f AboutActivity.kt
+          cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/about/AboutActivity.kt
+          package com.mastiwul.brosursales.about
+
+          import android.os.Bundle
+          import androidx.appcompat.app.AppCompatActivity
+          import com.mastiwul.brosursales.BuildConfig
+          import com.mastiwul.brosursales.databinding.ActivityAboutBinding
+
+          class AboutActivity : AppCompatActivity() {
+
+              private lateinit var binding: ActivityAboutBinding
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  binding = ActivityAboutBinding.inflate(layoutInflater)
+                  setContentView(binding.root)
+
+                  binding.btnBack.setOnClickListener { finish() }
+                  binding.tvAppName.text = "Brosur On The Go"
+                  binding.tvOwner.text = "Developer / Owner: MasTiwul"
+                  binding.tvVersion.text = "Versi: ${BuildConfig.VERSION_NAME} (Build #${BuildConfig.VERSION_CODE})"
+                  binding.tvChangelog.text = """
+                      • Auto-version build via GitHub Actions
+                      • Baca file Excel mentah langsung dari assets/ terkunci per Kode Produk
+                      • Edit harga, keterangan paket & identitas sales
+                      • Ekspor brosur 1 lembar A4 HD (JPG 300 DPI & PDF) dengan watermark kroscek
+                  """.trimIndent()
+              }
+          }
+          EOF
 
       - name: Ensure gradlew wrapper exists
         run: |
