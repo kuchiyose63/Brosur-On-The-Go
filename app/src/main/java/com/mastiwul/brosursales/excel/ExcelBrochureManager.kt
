@@ -1,0 +1,149 @@
+package com.mastiwul.brosursales.excel
+
+import android.content.Context
+import android.net.Uri
+import com.mastiwul.brosursales.model.ProductItem
+import com.mastiwul.brosursales.model.SalesProfile
+import org.apache.poi.ss.usermodel.DataFormatter
+import org.apache.poi.ss.usermodel.WorkbookFactory
+import java.io.File
+import java.io.FileOutputStream
+
+class ExcelBrochureManager(private val context: Context) {
+
+    private val formatter = DataFormatter()
+
+    /**
+     * Membaca daftar produk terkunci by KODE dari sheet INPUT_SALES
+     * di file master pada assets/ (atau file lokal yang sudah diupdate).
+     */
+    fun loadLockedProductsFromFile(file: File): List<ProductItem> {
+        val result = mutableListOf<ProductItem>()
+        file.inputStream().use { input ->
+            WorkbookFactory.create(input).use { wb ->
+                val sheet = wb.getSheet("INPUT_SALES") ?: return emptyList()
+
+                // Data produk pada sheet INPUT_SALES dimulai dari baris ke-13 (index 12)
+                for (r in 12..sheet.lastRowNum) {
+                    val row = sheet.getRow(r) ?: continue
+                    val code = formatter.formatCellValue(row.getCell(1)).trim() // Kolom B: KODE (LOCKED)
+                    if (code.isBlank()) continue
+
+                    val sheetTarget = formatter.formatCellValue(row.getCell(2)).trim() // Kolom C
+                    val category = formatter.formatCellValue(row.getCell(3)).trim()    // Kolom D
+                    val defaultPrice = parseLongSafe(formatter.formatCellValue(row.getCell(4))) // Kolom E
+                    val currentPrice = parseLongSafe(formatter.formatCellValue(row.getCell(5))) // Kolom F
+                    val description = formatter.formatCellValue(row.getCell(6)).trim()  // Kolom G
+                    val editableFlag = formatter.formatCellValue(row.getCell(7)).trim()  // Kolom H
+
+                    result.add(
+                        ProductItem(
+                            code = code,
+                            sheetTarget = sheetTarget,
+                            category = category,
+                            operator = category.substringBefore(" - ").ifBlank { category },
+                            defaultPrice = defaultPrice,
+                            price = if (currentPrice > 0L) currentPrice else defaultPrice,
+                            description = description,
+                            isDescriptionEditable = editableFlag.equals("YA", ignoreCase = true)
+                        )
+                    )
+                }
+            }
+        }
+        return result
+    }
+
+    /**
+     * Mengimpor file .xlsx eksternal milik sales dan mencocokkan nilai berdasarkan KODE (Kolom B).
+     * Kode yang tidak dikenali atau baris kosong diabaikan agar data tetap aman.
+     */
+    fun importPricesByCode(uri: Uri, currentList: List<ProductItem>): List<ProductItem> {
+        val priceMap = mutableMapOf<String, Long>()
+        val descMap = mutableMapOf<String, String>()
+
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            WorkbookFactory.create(input).use { wb ->
+                val sheet = wb.getSheet("INPUT_SALES") ?: wb.getSheetAt(0)
+                for (r in 12..sheet.lastRowNum) {
+                    val row = sheet.getRow(r) ?: continue
+                    val code = formatter.formatCellValue(row.getCell(1)).trim()
+                    if (code.isBlank()) continue
+
+                    val rawPrice = formatter.formatCellValue(row.getCell(5))
+                    val parsedPrice = parseLongSafe(rawPrice)
+                    if (parsedPrice > 0L) {
+                        priceMap[code] = parsedPrice
+                    }
+
+                    val desc = formatter.formatCellValue(row.getCell(6)).trim()
+                    if (desc.isNotBlank()) {
+                        descMap[code] = desc
+                    }
+                }
+            }
+        }
+
+        return currentList.map { item ->
+            val updatedPrice = priceMap[item.code] ?: item.price
+            val updatedDesc = if (item.isDescriptionEditable && descMap.containsKey(item.code)) {
+                descMap[item.code]!!
+            } else {
+                item.description
+            }
+            item.copy(price = updatedPrice, description = updatedDesc)
+        }
+    }
+
+    /**
+     * Mengekspor file .xlsx siap pakai dengan harga & keterangan yang sudah dicocokkan by KODE,
+     * serta identitas sales (Nama, No. Telp, ID, Watermark) pada sheet INPUT_SALES.
+     */
+    fun exportUpdatedExcel(
+        masterAssetName: String,
+        outputFile: File,
+        profile: SalesProfile,
+        products: List<ProductItem>
+    ): File {
+        val byCode = products.associateBy { it.code }
+
+        context.assets.open(masterAssetName).use { input ->
+            WorkbookFactory.create(input).use { wb ->
+                val ctrlSheet = wb.getSheet("INPUT_SALES")
+                if (ctrlSheet != null) {
+                    // Update profil sales pada kolom C (index 2)
+                    ctrlSheet.getRow(4)?.getCell(2)?.setCellValue(profile.salesName)
+                    ctrlSheet.getRow(5)?.getCell(2)?.setCellValue(profile.salesPhone)
+                    ctrlSheet.getRow(6)?.getCell(2)?.setCellValue(profile.salesId)
+                    ctrlSheet.getRow(7)?.getCell(2)?.setCellValue(if (profile.showWatermark) "YA" else "TIDAK")
+                    ctrlSheet.getRow(8)?.getCell(2)?.setCellValue(profile.globalMarkup.toDouble())
+
+                    // Update harga & keterangan berdasarkan pencocokan KODE (Kolom B / index 1)
+                    for (r in 12..ctrlSheet.lastRowNum) {
+                        val row = ctrlSheet.getRow(r) ?: continue
+                        val code = formatter.formatCellValue(row.getCell(1)).trim()
+                        val matched = byCode[code] ?: continue
+
+                        row.getCell(5)?.setCellValue(matched.price.toDouble()) // Kolom F: HARGA JUAL
+                        if (matched.isDescriptionEditable) {
+                            row.getCell(6)?.setCellValue(matched.description) // Kolom G: KETERANGAN
+                        }
+                    }
+                }
+
+                // Paksa evaluasi ulang formula saat dibuka di Excel/WPS
+                wb.creationHelper.createFormulaEvaluator().evaluateAll()
+
+                FileOutputStream(outputFile).use { out ->
+                    wb.write(out)
+                }
+            }
+        }
+        return outputFile
+    }
+
+    private fun parseLongSafe(raw: String): Long {
+        val clean = raw.replace("[^0-9]".toRegex(), "")
+        return clean.toLongOrNull() ?: 0L
+    }
+}
