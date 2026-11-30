@@ -141,7 +141,7 @@ jobs:
           }
           EOF
 
-      - name: Step 2 - Prepare folders & write Excel, AutoCrop & Export classes
+      - name: Step 2 - Prepare folders & write Excel, AutoCrop & PDF Export classes
         run: |
           mkdir -p app/src/main/java/com/mastiwul/brosursales/auth
           mkdir -p app/src/main/java/com/mastiwul/brosursales/about
@@ -640,6 +640,7 @@ jobs:
           import android.graphics.Bitmap
           import android.graphics.Color
           import android.graphics.Matrix
+          import android.graphics.Paint
           import android.graphics.Rect
           import android.graphics.pdf.PdfDocument
           import android.graphics.pdf.PdfRenderer
@@ -649,11 +650,17 @@ jobs:
 
           class PdfWhiteMarginCropper(private val context: Context) {
 
-              fun cropWhiteMargins(rawPdfBytes: ByteArray, marginPts: Float = 10f): ByteArray {
+              fun cropWhiteMargins(
+                  rawPdfBytes: ByteArray,
+                  marginPts: Float = 6f,
+                  targetAspectWidthOverHeight: Float = 210f / 297f
+              ): ByteArray {
                   val tempIn = File(context.cacheDir, "raw_crop_${System.nanoTime()}.pdf")
                   tempIn.writeBytes(rawPdfBytes)
 
                   val outDoc = PdfDocument()
+                  val drawPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
                   try {
                       ParcelFileDescriptor.open(tempIn, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                           PdfRenderer(pfd).use { renderer ->
@@ -679,13 +686,25 @@ jobs:
                                           val rightPt = (bounds.right / probeScale + marginPts).coerceAtMost(pageW.toFloat())
                                           val bottomPt = (bounds.bottom / probeScale + marginPts).coerceAtMost(pageH.toFloat())
 
-                                          val newW = (rightPt - leftPt).toInt().coerceAtLeast(100)
-                                          val newH = (bottomPt - topPt).toInt().coerceAtLeast(100)
+                                          val croppedW = (rightPt - leftPt).toInt().coerceAtLeast(100)
+                                          val croppedH = (bottomPt - topPt).toInt().coerceAtLeast(100)
+
+                                          // Sesuaikan lebar kanvas PDF akhir agar rasio lebar:tinggi pas kertas A4/A3 (210:297)
+                                          val currentAspect = croppedW.toFloat() / croppedH.toFloat()
+                                          val finalW: Int
+                                          val finalH: Int
+                                          if (currentAspect < targetAspectWidthOverHeight) {
+                                              finalW = (croppedH * targetAspectWidthOverHeight).toInt().coerceAtLeast(croppedW)
+                                              finalH = croppedH
+                                          } else {
+                                              finalW = croppedW
+                                              finalH = (croppedW / targetAspectWidthOverHeight).toInt().coerceAtLeast(croppedH)
+                                          }
 
                                           val hiScale = 3.0f
                                           val hiBmp = Bitmap.createBitmap(
-                                              (newW * hiScale).toInt(),
-                                              (newH * hiScale).toInt(),
+                                              (croppedW * hiScale).toInt(),
+                                              (croppedH * hiScale).toInt(),
                                               Bitmap.Config.ARGB_8888
                                           ).apply {
                                               eraseColor(Color.WHITE)
@@ -696,9 +715,9 @@ jobs:
                                           }
                                           page.render(hiBmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
 
-                                          val pageInfo = PdfDocument.PageInfo.Builder(newW, newH, i + 1).create()
+                                          val pageInfo = PdfDocument.PageInfo.Builder(finalW, finalH, i + 1).create()
                                           val outPage = outDoc.startPage(pageInfo)
-                                          outPage.canvas.drawBitmap(hiBmp, null, Rect(0, 0, newW, newH), null)
+                                          outPage.canvas.drawBitmap(hiBmp, null, Rect(0, 0, finalW, finalH), drawPaint)
                                           outDoc.finishPage(outPage)
                                           hiBmp.recycle()
                                       } else {
@@ -783,7 +802,6 @@ jobs:
           import org.json.JSONArray
           import org.json.JSONObject
           import java.io.BufferedReader
-          import java.io.ByteArrayOutputStream
           import java.io.File
           import java.io.InputStreamReader
           import java.io.OutputStreamWriter
@@ -861,8 +879,16 @@ jobs:
                   val rawFrontBytes = Base64.decode(json.getString("frontPdfBase64"), Base64.DEFAULT)
                   val rawBackBytes = Base64.decode(json.getString("backPdfBase64"), Base64.DEFAULT)
 
-                  val frontBytes = pdfCropper.cropWhiteMargins(rawFrontBytes, marginPts = 10f)
-                  val backBytes = pdfCropper.cropWhiteMargins(rawBackBytes, marginPts = 10f)
+                  val frontBytes = pdfCropper.cropWhiteMargins(
+                      rawFrontBytes,
+                      marginPts = 6f,
+                      targetAspectWidthOverHeight = 210f / 297f
+                  )
+                  val backBytes = pdfCropper.cropWhiteMargins(
+                      rawBackBytes,
+                      marginPts = 6f,
+                      targetAspectWidthOverHeight = 297f / 420f
+                  )
                   return frontBytes to backBytes
               }
 
@@ -891,50 +917,6 @@ jobs:
                       tempPdf.delete()
                   }
                   return outBitmaps
-              }
-
-              fun savePreviewJpgPair(
-                  frontPdfBytes: ByteArray,
-                  backPdfBytes: ByteArray,
-                  profile: SalesProfile
-              ): Pair<String, String> {
-                  val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-                  val safeName = profile.salesName.replace(Regex("[^A-Za-z0-9_-]"), "_")
-                  val frontName = "1_DEPAN_MODEL1_${safeName}_${stamp}.jpg"
-                  val backName = "2_BELAKANG_DATA_${safeName}_${stamp}.jpg"
-
-                  val frontBmp = renderPdfBytesToBitmaps(frontPdfBytes, maxWidthPx = 2200).firstOrNull()
-                      ?: throw IllegalStateException("Gagal merender gambar halaman depan")
-                  val backBmp = renderPdfBytesToBitmaps(backPdfBytes, maxWidthPx = 2400).firstOrNull()
-                      ?: throw IllegalStateException("Gagal merender gambar halaman belakang")
-
-                  try {
-                      val frontDisplay = saveSingleFileToDownloads(frontName, "image/jpeg", bitmapToJpgBytes(frontBmp))
-                      val backDisplay = saveSingleFileToDownloads(backName, "image/jpeg", bitmapToJpgBytes(backBmp))
-
-                      appendHistory(
-                          ExportHistoryEntry(
-                              timestamp = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date()),
-                              salesName = profile.salesName,
-                              fileType = "JPG",
-                              frontName = frontName,
-                              frontPath = frontDisplay,
-                              backName = backName,
-                              backPath = backDisplay
-                          )
-                      )
-                  } finally {
-                      if (!frontBmp.isRecycled) frontBmp.recycle()
-                      if (!backBmp.isRecycled) backBmp.recycle()
-                  }
-
-                  return frontName to backName
-              }
-
-              private fun bitmapToJpgBytes(bitmap: Bitmap): ByteArray {
-                  val baos = ByteArrayOutputStream()
-                  bitmap.compress(Bitmap.CompressFormat.JPEG, 95, baos)
-                  return baos.toByteArray()
               }
 
               fun exportSeparatePdfViaDrive(products: List<ProductItem>, profile: SalesProfile): DualPdfExportResult {
@@ -1665,7 +1647,7 @@ jobs:
 
                           runOnUiThread {
                               setBusy(false)
-                              displayRenderedPagesDialog(frontPdfBytes, backPdfBytes, frontBitmaps, backBitmaps)
+                              displayRenderedPagesDialog(frontBitmaps, backBitmaps)
                           }
                       } catch (e: Exception) {
                           runOnUiThread {
@@ -1676,12 +1658,7 @@ jobs:
                   }
               }
 
-              private fun displayRenderedPagesDialog(
-                  frontPdfBytes: ByteArray,
-                  backPdfBytes: ByteArray,
-                  frontBitmaps: List<Bitmap>,
-                  backBitmaps: List<Bitmap>
-              ) {
+              private fun displayRenderedPagesDialog(frontBitmaps: List<Bitmap>, backBitmaps: List<Bitmap>) {
                   val allBitmaps = frontBitmaps + backBitmaps
                   if (allBitmaps.isEmpty()) {
                       Toast.makeText(this, "Halaman preview kosong", Toast.LENGTH_SHORT).show()
@@ -1739,32 +1716,10 @@ jobs:
                   container.addView(tabRow)
                   container.addView(scroll)
 
-                  val profileSnapshot = salesProfile
                   val dialog = AlertDialog.Builder(this)
-                      .setTitle("Preview Hasil PDF")
+                      .setTitle("Preview Hasil PDF (Rasio A4/A3)")
                       .setView(container)
                       .setPositiveButton("Export PDF") { _, _ -> runPdfExport() }
-                      .setNeutralButton("Simpan JPG") { _, _ ->
-                          setBusy(true, "Menyimpan gambar JPG ke Download/BrosurOnTheGo...")
-                          executor.execute {
-                              try {
-                                  val (fJpg, bJpg) = exporter.savePreviewJpgPair(frontPdfBytes, backPdfBytes, profileSnapshot)
-                                  runOnUiThread {
-                                      setBusy(false)
-                                      Toast.makeText(
-                                          this,
-                                          "JPG tersimpan di Download/BrosurOnTheGo ($fJpg, $bJpg)",
-                                          Toast.LENGTH_SHORT
-                                      ).show()
-                                  }
-                              } catch (e: Exception) {
-                                  runOnUiThread {
-                                      setBusy(false)
-                                      Toast.makeText(this, "Gagal simpan JPG: ${e.message}", Toast.LENGTH_SHORT).show()
-                                  }
-                              }
-                          }
-                      }
                       .setNegativeButton("Tutup", null)
                       .create()
 
@@ -1932,18 +1887,17 @@ jobs:
                           setTextColor(0xFF0F294A.toInt())
                       }
 
-                      val mime = if (entry.fileType.equals("JPG", ignoreCase = true)) "image/jpeg" else "application/pdf"
                       val f1 = resolveHistoryFile(entry.frontName)
                       val f2 = resolveHistoryFile(entry.backName)
 
                       val tvFront = TextView(this).apply {
-                          text = "▶ Depan: ${entry.frontName}"
+                          text = "▶ Depan (A4): ${entry.frontName}"
                           setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                           setTextColor(0xFF1D4ED8.toInt())
                           setPadding(0, 10, 0, 6)
                           setOnClickListener {
                               if (f1 != null && f1.exists()) {
-                                  openFileDirectly(f1, mime)
+                                  openFileDirectly(f1, "application/pdf")
                               } else {
                                   Toast.makeText(this@MainActivity, "File depan tidak ditemukan", Toast.LENGTH_SHORT).show()
                               }
@@ -1951,13 +1905,13 @@ jobs:
                       }
 
                       val tvBack = TextView(this).apply {
-                          text = "▶ Belakang: ${entry.backName}"
+                          text = "▶ Belakang (A3): ${entry.backName}"
                           setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                           setTextColor(0xFFB91C1C.toInt())
                           setPadding(0, 6, 0, 2)
                           setOnClickListener {
                               if (f2 != null && f2.exists()) {
-                                  openFileDirectly(f2, mime)
+                                  openFileDirectly(f2, "application/pdf")
                               } else {
                                   Toast.makeText(this@MainActivity, "File belakang tidak ditemukan", Toast.LENGTH_SHORT).show()
                               }
@@ -1973,7 +1927,7 @@ jobs:
                   scroll.addView(listLayout)
 
                   AlertDialog.Builder(this)
-                      .setTitle("Histori Ekspor (Klik untuk Buka)")
+                      .setTitle("Histori Ekspor PDF (Klik untuk Buka)")
                       .setView(scroll)
                       .setPositiveButton("Tutup", null)
                       .show()
@@ -2213,10 +2167,10 @@ jobs:
                   binding.tvOwner.text = "Developer / Owner: MasTiwul"
                   binding.tvVersion.text = "Versi: ${BuildConfig.VERSION_NAME} (Build #${BuildConfig.VERSION_CODE})"
                   binding.tvChangelog.text = """
-                      • Penyimpanan tunggal anti-dobel di Download/BrosurOnTheGo (PDF & JPG)
-                      • Tombol Simpan JPG di layar Preview untuk cetak borderless di Epson iPrint
-                      • Auto-crop kanvas putih PDF via PdfWhiteMarginCropper (margin 10pt)
+                      • Auto-crop & penyesuaian rasio kanvas PDF ke standar kertas A4/A3 (210:297)
+                      • Penyimpanan tunggal anti-dobel di Download/BrosurOnTheGo
                       • Kode penanda [APP] hanya di footer, nama sales bersih
+                      • CS & WA Center terkunci
                   """.trimIndent()
               }
           }
