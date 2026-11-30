@@ -141,7 +141,7 @@ jobs:
           }
           EOF
 
-      - name: Step 2 - Prepare folders & write Excel & Export classes
+      - name: Step 2 - Prepare folders & write Excel & PDF Export classes
         run: |
           mkdir -p app/src/main/java/com/mastiwul/brosursales/auth
           mkdir -p app/src/main/java/com/mastiwul/brosursales/about
@@ -628,12 +628,8 @@ jobs:
 
           import android.content.ContentValues
           import android.content.Context
-          import android.graphics.Bitmap
-          import android.graphics.Color
-          import android.graphics.pdf.PdfRenderer
           import android.os.Build
           import android.os.Environment
-          import android.os.ParcelFileDescriptor
           import android.provider.MediaStore
           import android.util.Base64
           import com.mastiwul.brosursales.R
@@ -644,7 +640,6 @@ jobs:
           import org.json.JSONObject
           import java.io.BufferedReader
           import java.io.File
-          import java.io.FileOutputStream
           import java.io.InputStreamReader
           import java.io.OutputStreamWriter
           import java.net.HttpURLConnection
@@ -652,15 +647,12 @@ jobs:
           import java.text.SimpleDateFormat
           import java.util.Date
           import java.util.Locale
-          import kotlin.math.max
-          import kotlin.math.min
 
-          data class DualExportResult(
-              val frontFile: File,
-              val backFile: File,
+          data class DualPdfExportResult(
+              val frontPdfFile: File,
+              val backPdfFile: File,
               val frontDisplayPath: String,
-              val backDisplayPath: String,
-              val isPdf: Boolean
+              val backDisplayPath: String
           )
 
           data class ExportHistoryEntry(
@@ -680,19 +672,13 @@ jobs:
 
               private val historyFile = File(context.filesDir, "export_history_v1.json")
 
-              fun getDocumentsDir(): File {
-                  return File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "BrosurOnTheGo").apply {
-                      if (!exists()) mkdirs()
-                  }
-              }
-
               fun getDownloadsDir(): File {
                   return File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "BrosurOnTheGo").apply {
                       if (!exists()) mkdirs()
                   }
               }
 
-              fun exportSeparatePdfViaDrive(products: List<ProductItem>, profile: SalesProfile): DualExportResult {
+              fun exportSeparatePdfViaDrive(products: List<ProductItem>, profile: SalesProfile): DualPdfExportResult {
                   val endpointUrl = context.getString(R.string.gdrive_renderer_url).trim()
                   val token = context.getString(R.string.gdrive_renderer_token).trim()
 
@@ -731,8 +717,8 @@ jobs:
                   val frontBytes = Base64.decode(json.getString("frontPdfBase64"), Base64.DEFAULT)
                   val backBytes = Base64.decode(json.getString("backPdfBase64"), Base64.DEFAULT)
 
-                  val (frontPdf, frontDisplay) = saveBytesToDocumentsAndDownloads(frontName, frontBytes, "application/pdf", Environment.DIRECTORY_DOCUMENTS)
-                  val (backPdf, backDisplay) = saveBytesToDocumentsAndDownloads(backName, backBytes, "application/pdf", Environment.DIRECTORY_DOCUMENTS)
+                  val (frontPdf, frontDisplay) = savePdfToDownload(frontName, frontBytes)
+                  val (backPdf, backDisplay) = savePdfToDownload(backName, backBytes)
 
                   appendHistory(
                       ExportHistoryEntry(
@@ -746,61 +732,11 @@ jobs:
                       )
                   )
 
-                  return DualExportResult(
-                      frontFile = frontPdf,
-                      backFile = backPdf,
+                  return DualPdfExportResult(
+                      frontPdfFile = frontPdf,
+                      backPdfFile = backPdf,
                       frontDisplayPath = frontDisplay,
-                      backDisplayPath = backDisplay,
-                      isPdf = true
-                  )
-              }
-
-              fun exportSeparateJpgViaDrive(products: List<ProductItem>, profile: SalesProfile): DualExportResult {
-                  val pdfPair = exportSeparatePdfViaDrive(products, profile)
-                  val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-                  val safeName = profile.salesName.replace(Regex("[^A-Za-z0-9_-]"), "_")
-
-                  val frontJpgName = "1_DEPAN_MODEL1_${safeName}_${stamp}.jpg"
-                  val backJpgName = "2_BELAKANG_DATA_${safeName}_${stamp}.jpg"
-
-                  val tempFrontJpg = File(context.cacheDir, frontJpgName)
-                  renderFirstPagePdfToJpg(pdfPair.frontFile, tempFrontJpg)
-                  val (frontJpg, frontDisplay) = saveBytesToDocumentsAndDownloads(
-                      frontJpgName,
-                      tempFrontJpg.readBytes(),
-                      "image/jpeg",
-                      Environment.DIRECTORY_DOWNLOADS
-                  )
-                  tempFrontJpg.delete()
-
-                  val tempBackJpg = File(context.cacheDir, backJpgName)
-                  renderFirstPagePdfToJpg(pdfPair.backFile, tempBackJpg)
-                  val (backJpg, backDisplay) = saveBytesToDocumentsAndDownloads(
-                      backJpgName,
-                      tempBackJpg.readBytes(),
-                      "image/jpeg",
-                      Environment.DIRECTORY_DOWNLOADS
-                  )
-                  tempBackJpg.delete()
-
-                  appendHistory(
-                      ExportHistoryEntry(
-                          timestamp = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date()),
-                          salesName = profile.salesName,
-                          fileType = "JPG",
-                          frontName = frontJpgName,
-                          frontPath = frontDisplay,
-                          backName = backJpgName,
-                          backPath = backDisplay
-                      )
-                  )
-
-                  return DualExportResult(
-                      frontFile = frontJpg,
-                      backFile = backJpg,
-                      frontDisplayPath = frontDisplay,
-                      backDisplayPath = backDisplay,
-                      isPdf = false
+                      backDisplayPath = backDisplay
                   )
               }
 
@@ -853,35 +789,18 @@ jobs:
                   }
               }
 
-              private fun saveBytesToDocumentsAndDownloads(
+              private fun savePdfToDownload(
                   displayName: String,
-                  bytes: ByteArray,
-                  mimeType: String,
-                  primaryPublicDir: String
+                  bytes: ByteArray
               ): Pair<File, String> {
-                  val targetFolder = if (primaryPublicDir == Environment.DIRECTORY_DOCUMENTS) {
-                      getDocumentsDir()
-                  } else {
-                      getDownloadsDir()
-                  }
-                  val primaryFile = File(targetFolder, displayName).apply { writeBytes(bytes) }
-
-                  val secondaryFolder = if (primaryPublicDir == Environment.DIRECTORY_DOCUMENTS) {
-                      getDownloadsDir()
-                  } else {
-                      getDocumentsDir()
-                  }
-                  try {
-                      File(secondaryFolder, displayName).writeBytes(bytes)
-                  } catch (_: Exception) {
-                  }
+                  val outFile = File(getDownloadsDir(), displayName).apply { writeBytes(bytes) }
 
                   try {
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                           val values = ContentValues().apply {
                               put(MediaStore.Downloads.DISPLAY_NAME, displayName)
-                              put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                              put(MediaStore.Downloads.RELATIVE_PATH, "$primaryPublicDir/BrosurOnTheGo")
+                              put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
+                              put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/BrosurOnTheGo")
                               put(MediaStore.Downloads.IS_PENDING, 1)
                           }
                           val resolver = context.contentResolver
@@ -896,105 +815,7 @@ jobs:
                   } catch (_: Exception) {
                   }
 
-                  val folderLabel = if (primaryPublicDir == Environment.DIRECTORY_DOCUMENTS) "Documents" else "Download"
-                  return primaryFile to "$folderLabel/BrosurOnTheGo/$displayName"
-              }
-
-              private fun renderFirstPagePdfToJpg(pdfFile: File, outJpg: File) {
-                  val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
-                  val renderer = PdfRenderer(pfd)
-                  val page = renderer.openPage(0)
-
-                  val scale = 3.0f
-                  val width = (page.width * scale).toInt().coerceAtLeast(1)
-                  val height = (page.height * scale).toInt().coerceAtLeast(1)
-
-                  val rawBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                  page.render(rawBitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                  page.close()
-                  renderer.close()
-                  pfd.close()
-
-                  val finalBitmap = autoCropDarkOrUniformOuterBorder(rawBitmap, marginPx = 12)
-                  if (finalBitmap !== rawBitmap) {
-                      rawBitmap.recycle()
-                  }
-
-                  FileOutputStream(outJpg).use { out ->
-                      finalBitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
-                  }
-                  finalBitmap.recycle()
-              }
-
-              private fun autoCropDarkOrUniformOuterBorder(src: Bitmap, marginPx: Int): Bitmap {
-                  val w = src.width
-                  val h = src.height
-                  if (w < 60 || h < 60) return src
-
-                  fun isRichOrBrightPixel(px: Int): Boolean {
-                      val r = Color.red(px)
-                      val g = Color.green(px)
-                      val b = Color.blue(px)
-                      val maxC = max(r, max(g, b))
-                      val minC = min(r, min(g, b))
-                      val chroma = maxC - minC
-                      val lum = (0.299 * r + 0.587 * g + 0.114 * b)
-                      return chroma > 22 || lum > 155.0
-                  }
-
-                  val stepX = (w / 160).coerceAtLeast(1)
-                  val stepY = (h / 160).coerceAtLeast(1)
-
-                  var top = 0
-                  while (top < h / 3) {
-                      var active = 0
-                      for (x in 0 until w step stepX) {
-                          if (isRichOrBrightPixel(src.getPixel(x, top))) active++
-                      }
-                      if (active >= 6) break
-                      top++
-                  }
-
-                  var bottom = h - 1
-                  while (bottom > (h * 2) / 3) {
-                      var active = 0
-                      for (x in 0 until w step stepX) {
-                          if (isRichOrBrightPixel(src.getPixel(x, bottom))) active++
-                      }
-                      if (active >= 6) break
-                      bottom--
-                  }
-
-                  var left = 0
-                  while (left < w / 3) {
-                      var active = 0
-                      for (y in 0 until h step stepY) {
-                          if (isRichOrBrightPixel(src.getPixel(left, y))) active++
-                      }
-                      if (active >= 6) break
-                      left++
-                  }
-
-                  var right = w - 1
-                  while (right > (w * 2) / 3) {
-                      var active = 0
-                      for (y in 0 until h step stepY) {
-                          if (isRichOrBrightPixel(src.getPixel(right, y))) active++
-                      }
-                      if (active >= 6) break
-                      right--
-                  }
-
-                  val cropLeft = (left - marginPx).coerceIn(0, w - 2)
-                  val cropTop = (top - marginPx).coerceIn(0, h - 2)
-                  val cropRight = (right + marginPx).coerceIn(cropLeft + 1, w - 1)
-                  val cropBottom = (bottom + marginPx).coerceIn(cropTop + 1, h - 1)
-
-                  val cropW = (cropRight - cropLeft + 1).coerceAtLeast(1)
-                  val cropH = (cropBottom - cropTop + 1).coerceAtLeast(1)
-
-                  if (cropW >= w - 6 && cropH >= h - 6) return src
-                  return Bitmap.createBitmap(src, cropLeft, cropTop, cropW, cropH)
+                  return outFile to "Download/BrosurOnTheGo/$displayName"
               }
 
               private fun postJson(targetUrl: String, jsonBody: String): String {
@@ -1378,50 +1199,39 @@ jobs:
                   android:background="#FFFFFF"
                   android:elevation="6dp"
                   android:orientation="horizontal"
-                  android:padding="6dp">
+                  android:padding="8dp">
 
                   <Button
                       android:id="@+id/btnSaveChanges"
                       android:layout_width="0dp"
                       android:layout_height="44dp"
-                      android:layout_weight="0.85"
+                      android:layout_weight="1"
                       android:backgroundTint="#0F766E"
                       android:text="Simpan"
                       android:textColor="#FFFFFF"
-                      android:textSize="11sp" />
+                      android:textSize="12sp" />
 
                   <Button
                       android:id="@+id/btnPreview"
                       android:layout_width="0dp"
                       android:layout_height="44dp"
-                      android:layout_marginStart="4dp"
-                      android:layout_weight="0.9"
+                      android:layout_marginStart="6dp"
+                      android:layout_weight="1"
                       android:backgroundTint="#334155"
                       android:text="Preview"
                       android:textColor="#FFFFFF"
-                      android:textSize="11sp" />
-
-                  <Button
-                      android:id="@+id/btnExportJpg"
-                      android:layout_width="0dp"
-                      android:layout_height="44dp"
-                      android:layout_marginStart="4dp"
-                      android:layout_weight="1"
-                      android:backgroundTint="#1D4ED8"
-                      android:text="JPG"
-                      android:textColor="#FFFFFF"
-                      android:textSize="11sp" />
+                      android:textSize="12sp" />
 
                   <Button
                       android:id="@+id/btnExportPdf"
                       android:layout_width="0dp"
                       android:layout_height="44dp"
-                      android:layout_marginStart="4dp"
-                      android:layout_weight="1"
+                      android:layout_marginStart="6dp"
+                      android:layout_weight="1.15"
                       android:backgroundTint="#B91C1C"
-                      android:text="PDF"
+                      android:text="Export PDF"
                       android:textColor="#FFFFFF"
-                      android:textSize="11sp" />
+                      android:textSize="12sp" />
               </LinearLayout>
           </LinearLayout>
           EOF
@@ -1455,7 +1265,7 @@ jobs:
           import com.mastiwul.brosursales.databinding.ActivityMainBinding
           import com.mastiwul.brosursales.excel.ExcelBrochureManager
           import com.mastiwul.brosursales.export.BrochureExporter
-          import com.mastiwul.brosursales.export.DualExportResult
+          import com.mastiwul.brosursales.export.DualPdfExportResult
           import com.mastiwul.brosursales.export.ExportHistoryEntry
           import com.mastiwul.brosursales.model.ProductItem
           import com.mastiwul.brosursales.model.SalesProfile
@@ -1613,8 +1423,7 @@ jobs:
                   }
 
                   binding.btnPreview.setOnClickListener { showPreExportPreviewDialog() }
-                  binding.btnExportJpg.setOnClickListener { runDriveExport(isPdf = false) }
-                  binding.btnExportPdf.setOnClickListener { runDriveExport(isPdf = true) }
+                  binding.btnExportPdf.setOnClickListener { runPdfExport() }
               }
 
               private fun showPreExportPreviewDialog() {
@@ -1637,13 +1446,14 @@ jobs:
                       val extraCount = if (changedItems.size > 25) "\n...dan ${changedItems.size - 25} item lainnya" else ""
 
                       text = """
-                          KROSCEK SEBELUM DOWNLOAD
+                          KROSCEK SEBELUM EXPORT PDF
                           --------------------------
                           Sales      : ${salesProfile.salesName}
                           No. Sales  : ${salesProfile.salesPhone}
                           CS Lock    : ${ExcelBrochureManager.CS_NUMBER_DASH}
                           WA Center  : ${ExcelBrochureManager.WA_CENTER_DASH}
                           Kertas     : MODEL1 = A4 • DATA = A3
+                          Lokasi     : Download/BrosurOnTheGo
                           Total Item : ${allProducts.size} produk (${changedItems.size} diubah)
 
                           DAFTAR PERUBAHAN:
@@ -1657,8 +1467,7 @@ jobs:
                   AlertDialog.Builder(this)
                       .setTitle("Preview Brosur (Kroscek)")
                       .setView(scroll)
-                      .setPositiveButton("Download JPG") { _, _ -> runDriveExport(isPdf = false) }
-                      .setNeutralButton("Download PDF") { _, _ -> runDriveExport(isPdf = true) }
+                      .setPositiveButton("Export PDF") { _, _ -> runPdfExport() }
                       .setNegativeButton("Edit Lagi", null)
                       .show()
               }
@@ -1753,20 +1562,15 @@ jobs:
                   binding.tvSubtitleInfo.text = "Sales: ${salesProfile.salesName} • Menampilkan ${list.size} produk"
               }
 
-              private fun runDriveExport(isPdf: Boolean) {
+              private fun runPdfExport() {
                   val snapshot = allProducts.toList()
                   val profileSnapshot = salesProfile
-                  val label = if (isPdf) "Render 2 PDF via Google Drive..." else "Render 2 JPG via Google Drive..."
-                  setBusy(true, label)
+                  setBusy(true, "Render 2 PDF (A4 & A3) via Google Drive...")
 
                   executor.execute {
                       try {
                           excelManager.saveProductsCache(snapshot)
-                          val res = if (isPdf) {
-                              exporter.exportSeparatePdfViaDrive(snapshot, profileSnapshot)
-                          } else {
-                              exporter.exportSeparateJpgViaDrive(snapshot, profileSnapshot)
-                          }
+                          val res = exporter.exportSeparatePdfViaDrive(snapshot, profileSnapshot)
                           runOnUiThread {
                               setBusy(false)
                               showSavedSummaryDialog(res)
@@ -1774,27 +1578,27 @@ jobs:
                       } catch (e: Exception) {
                           runOnUiThread {
                               setBusy(false)
-                              Toast.makeText(this, "Gagal ekspor Drive: ${e.message}", Toast.LENGTH_LONG).show()
+                              Toast.makeText(this, "Gagal ekspor PDF: ${e.message}", Toast.LENGTH_LONG).show()
                           }
                       }
                   }
               }
 
-              private fun showSavedSummaryDialog(res: DualExportResult) {
+              private fun showSavedSummaryDialog(res: DualPdfExportResult) {
                   val msg = """
-                      Berhasil disimpan ke Documents & Download:
+                      Berhasil disimpan ke Download/BrosurOnTheGo:
 
-                      1. ${res.frontFile.name}
+                      1. ${res.frontPdfFile.name} (A4)
                          ${res.frontDisplayPath}
 
-                      2. ${res.backFile.name}
+                      2. ${res.backPdfFile.name} (A3)
                          ${res.backDisplayPath}
 
                       Buka file kapan saja melalui menu Histori.
                   """.trimIndent()
 
                   AlertDialog.Builder(this)
-                      .setTitle("Ekspor Selesai")
+                      .setTitle("Ekspor PDF Selesai")
                       .setMessage(msg)
                       .setPositiveButton("OK", null)
                       .show()
@@ -1834,18 +1638,17 @@ jobs:
                           setTextColor(0xFF0F294A.toInt())
                       }
 
-                      val mime = if (entry.fileType == "PDF") "application/pdf" else "image/jpeg"
                       val f1 = resolveHistoryFile(entry.frontName)
                       val f2 = resolveHistoryFile(entry.backName)
 
                       val tvFront = TextView(this).apply {
-                          text = "▶ Depan: ${entry.frontName} (${entry.frontPath})"
+                          text = "▶ Depan (A4): ${entry.frontName} (${entry.frontPath})"
                           setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                           setTextColor(0xFF1D4ED8.toInt())
                           setPadding(0, 10, 0, 6)
                           setOnClickListener {
                               if (f1 != null && f1.exists()) {
-                                  openFileDirectly(f1, mime)
+                                  openFileDirectly(f1, "application/pdf")
                               } else {
                                   Toast.makeText(this@MainActivity, "File depan tidak ditemukan", Toast.LENGTH_SHORT).show()
                               }
@@ -1853,13 +1656,13 @@ jobs:
                       }
 
                       val tvBack = TextView(this).apply {
-                          text = "▶ Belakang: ${entry.backName} (${entry.backPath})"
+                          text = "▶ Belakang (A3): ${entry.backName} (${entry.backPath})"
                           setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                           setTextColor(0xFFB91C1C.toInt())
                           setPadding(0, 6, 0, 2)
                           setOnClickListener {
                               if (f2 != null && f2.exists()) {
-                                  openFileDirectly(f2, mime)
+                                  openFileDirectly(f2, "application/pdf")
                               } else {
                                   Toast.makeText(this@MainActivity, "File belakang tidak ditemukan", Toast.LENGTH_SHORT).show()
                               }
@@ -1875,7 +1678,7 @@ jobs:
                   scroll.addView(listLayout)
 
                   AlertDialog.Builder(this)
-                      .setTitle("Histori Ekspor (Klik File untuk Buka)")
+                      .setTitle("Histori Ekspor PDF (Klik untuk Buka)")
                       .setView(scroll)
                       .setPositiveButton("Tutup", null)
                       .show()
@@ -1883,8 +1686,6 @@ jobs:
 
               private fun resolveHistoryFile(fileName: String): File? {
                   if (fileName.isBlank()) return null
-                  val inDocs = File(exporter.getDocumentsDir(), fileName)
-                  if (inDocs.exists()) return inDocs
                   val inDownloads = File(exporter.getDownloadsDir(), fileName)
                   if (inDownloads.exists()) return inDownloads
                   return null
@@ -1912,11 +1713,11 @@ jobs:
                   executor.execute {
                       try {
                           val assetName = excelManager.findRawExcelAssetName()
-                          val outFile = File(exporter.getDocumentsDir(), "UPDATE_BROSUR_${profileSnapshot.salesName}.xlsx")
+                          val outFile = File(exporter.getDownloadsDir(), "UPDATE_BROSUR_${profileSnapshot.salesName}.xlsx")
                           excelManager.exportUpdatedExcelFromRaw(assetName, outFile, profileSnapshot, snapshot)
                           runOnUiThread {
                               setBusy(false)
-                              Toast.makeText(this, "Tersimpan: Documents/BrosurOnTheGo/${outFile.name}", Toast.LENGTH_LONG).show()
+                              Toast.makeText(this, "Tersimpan: Download/BrosurOnTheGo/${outFile.name}", Toast.LENGTH_LONG).show()
                           }
                       } catch (e: Exception) {
                           runOnUiThread {
@@ -1995,7 +1796,6 @@ jobs:
               private fun setBusy(busy: Boolean, statusText: String = "") {
                   binding.progressBar.visibility = if (busy) View.VISIBLE else View.GONE
                   binding.btnPreview.isEnabled = !busy
-                  binding.btnExportJpg.isEnabled = !busy
                   binding.btnExportPdf.isEnabled = !busy
                   binding.btnSaveChanges.isEnabled = !busy
                   if (busy && statusText.isNotEmpty()) {
@@ -2115,11 +1915,10 @@ jobs:
                   binding.tvOwner.text = "Developer / Owner: MasTiwul"
                   binding.tvVersion.text = "Versi: ${BuildConfig.VERSION_NAME} (Build #${BuildConfig.VERSION_CODE})"
                   binding.tvChangelog.text = """
-                      • MODEL1 ukuran A4 & DATA ukuran A3
+                      • Ekspor JPG dihilangkan, fokus 2 PDF (MODEL1 = A4, DATA = A3)
+                      • Simpan 1 lokasi saja di Download/BrosurOnTheGo tanpa auto-open
+                      • Margin PDF dirapikan (0.05 inci) agar tepi tidak terlalu lebar
                       • CS (0858-1314-1516) & WA Center (0857-1719-2021) dikunci tetap
-                      • Tombol Preview untuk kroscek sebelum download JPG/PDF
-                      • Simpan ke Documents/BrosurOnTheGo & Download/BrosurOnTheGo tanpa auto-open
-                      • Menu Histori rapi dan bisa diklik langsung untuk membuka file
                   """.trimIndent()
               }
           }
