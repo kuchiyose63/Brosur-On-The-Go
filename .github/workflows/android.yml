@@ -785,7 +785,6 @@ jobs:
           import java.io.BufferedReader
           import java.io.ByteArrayOutputStream
           import java.io.File
-          import java.io.FileOutputStream
           import java.io.InputStreamReader
           import java.io.OutputStreamWriter
           import java.net.HttpURLConnection
@@ -795,8 +794,8 @@ jobs:
           import java.util.Locale
 
           data class DualPdfExportResult(
-              val frontPdfFile: File,
-              val backPdfFile: File,
+              val frontFileName: String,
+              val backFileName: String,
               val frontDisplayPath: String,
               val backDisplayPath: String
           )
@@ -820,9 +819,10 @@ jobs:
               private val pdfCropper = PdfWhiteMarginCropper(context)
 
               fun getDownloadsDir(): File {
-                  return File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "BrosurOnTheGo").apply {
-                      if (!exists()) mkdirs()
-                  }
+                  return File(
+                      Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                      "BrosurOnTheGo"
+                  )
               }
 
               fun renderPdfPairBytes(products: List<ProductItem>, profile: SalesProfile): Pair<ByteArray, ByteArray> {
@@ -909,8 +909,20 @@ jobs:
                       ?: throw IllegalStateException("Gagal merender gambar halaman belakang")
 
                   try {
-                      saveBitmapAsJpg(frontName, frontBmp)
-                      saveBitmapAsJpg(backName, backBmp)
+                      val frontDisplay = saveSingleFileToDownloads(frontName, "image/jpeg", bitmapToJpgBytes(frontBmp))
+                      val backDisplay = saveSingleFileToDownloads(backName, "image/jpeg", bitmapToJpgBytes(backBmp))
+
+                      appendHistory(
+                          ExportHistoryEntry(
+                              timestamp = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date()),
+                              salesName = profile.salesName,
+                              fileType = "JPG",
+                              frontName = frontName,
+                              frontPath = frontDisplay,
+                              backName = backName,
+                              backPath = backDisplay
+                          )
+                      )
                   } finally {
                       if (!frontBmp.isRecycled) frontBmp.recycle()
                       if (!backBmp.isRecycled) backBmp.recycle()
@@ -919,37 +931,10 @@ jobs:
                   return frontName to backName
               }
 
-              private fun saveBitmapAsJpg(displayName: String, bitmap: Bitmap) {
+              private fun bitmapToJpgBytes(bitmap: Bitmap): ByteArray {
                   val baos = ByteArrayOutputStream()
                   bitmap.compress(Bitmap.CompressFormat.JPEG, 95, baos)
-                  val jpgBytes = baos.toByteArray()
-
-                  File(getDownloadsDir(), displayName).writeBytes(jpgBytes)
-
-                  try {
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                          val values = ContentValues().apply {
-                              put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
-                              put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                              put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/BrosurOnTheGo")
-                              put(MediaStore.Images.Media.IS_PENDING, 1)
-                          }
-                          val resolver = context.contentResolver
-                          val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                          if (uri != null) {
-                              resolver.openOutputStream(uri)?.use { out -> out.write(jpgBytes) }
-                              values.clear()
-                              values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                              resolver.update(uri, values, null, null)
-                          }
-                      } else {
-                          val picDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "BrosurOnTheGo").apply {
-                              if (!exists()) mkdirs()
-                          }
-                          FileOutputStream(File(picDir, displayName)).use { out -> out.write(jpgBytes) }
-                      }
-                  } catch (_: Exception) {
-                  }
+                  return baos.toByteArray()
               }
 
               fun exportSeparatePdfViaDrive(products: List<ProductItem>, profile: SalesProfile): DualPdfExportResult {
@@ -960,8 +945,8 @@ jobs:
 
                   val (frontBytes, backBytes) = renderPdfPairBytes(products, profile)
 
-                  val (frontPdf, frontDisplay) = savePdfToDownload(frontName, frontBytes)
-                  val (backPdf, backDisplay) = savePdfToDownload(backName, backBytes)
+                  val frontDisplay = saveSingleFileToDownloads(frontName, "application/pdf", frontBytes)
+                  val backDisplay = saveSingleFileToDownloads(backName, "application/pdf", backBytes)
 
                   appendHistory(
                       ExportHistoryEntry(
@@ -976,11 +961,38 @@ jobs:
                   )
 
                   return DualPdfExportResult(
-                      frontPdfFile = frontPdf,
-                      backPdfFile = backPdf,
+                      frontFileName = frontName,
+                      backFileName = backName,
                       frontDisplayPath = frontDisplay,
                       backDisplayPath = backDisplay
                   )
+              }
+
+              private fun saveSingleFileToDownloads(
+                  displayName: String,
+                  mimeType: String,
+                  bytes: ByteArray
+              ): String {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      val values = ContentValues().apply {
+                          put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+                          put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                          put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/BrosurOnTheGo")
+                          put(MediaStore.Downloads.IS_PENDING, 1)
+                      }
+                      val resolver = context.contentResolver
+                      val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                          ?: throw IllegalStateException("Gagal membuat file di Download/BrosurOnTheGo")
+
+                      resolver.openOutputStream(uri)?.use { out -> out.write(bytes) }
+                      values.clear()
+                      values.put(MediaStore.Downloads.IS_PENDING, 0)
+                      resolver.update(uri, values, null, null)
+                  } else {
+                      val dir = getDownloadsDir().apply { if (!exists()) mkdirs() }
+                      File(dir, displayName).writeBytes(bytes)
+                  }
+                  return "Download/BrosurOnTheGo/$displayName"
               }
 
               fun loadHistory(): List<ExportHistoryEntry> {
@@ -1030,35 +1042,6 @@ jobs:
                       historyFile.writeText(arr.toString())
                   } catch (_: Exception) {
                   }
-              }
-
-              private fun savePdfToDownload(
-                  displayName: String,
-                  bytes: ByteArray
-              ): Pair<File, String> {
-                  val outFile = File(getDownloadsDir(), displayName).apply { writeBytes(bytes) }
-
-                  try {
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                          val values = ContentValues().apply {
-                              put(MediaStore.Downloads.DISPLAY_NAME, displayName)
-                              put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
-                              put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/BrosurOnTheGo")
-                              put(MediaStore.Downloads.IS_PENDING, 1)
-                          }
-                          val resolver = context.contentResolver
-                          val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                          if (uri != null) {
-                              resolver.openOutputStream(uri)?.use { out -> out.write(bytes) }
-                              values.clear()
-                              values.put(MediaStore.Downloads.IS_PENDING, 0)
-                              resolver.update(uri, values, null, null)
-                          }
-                      }
-                  } catch (_: Exception) {
-                  }
-
-                  return outFile to "Download/BrosurOnTheGo/$displayName"
               }
 
               private fun postJson(targetUrl: String, jsonBody: String): String {
@@ -1762,7 +1745,7 @@ jobs:
                       .setView(container)
                       .setPositiveButton("Export PDF") { _, _ -> runPdfExport() }
                       .setNeutralButton("Simpan JPG") { _, _ ->
-                          setBusy(true, "Menyimpan gambar JPG ke Galeri...")
+                          setBusy(true, "Menyimpan gambar JPG ke Download/BrosurOnTheGo...")
                           executor.execute {
                               try {
                                   val (fJpg, bJpg) = exporter.savePreviewJpgPair(frontPdfBytes, backPdfBytes, profileSnapshot)
@@ -1770,7 +1753,7 @@ jobs:
                                       setBusy(false)
                                       Toast.makeText(
                                           this,
-                                          "JPG tersimpan di Galeri / Pictures/BrosurOnTheGo ($fJpg, $bJpg)",
+                                          "JPG tersimpan di Download/BrosurOnTheGo ($fJpg, $bJpg)",
                                           Toast.LENGTH_SHORT
                                       ).show()
                                   }
@@ -1902,7 +1885,7 @@ jobs:
                               setBusy(false)
                               Toast.makeText(
                                   this,
-                                  "PDF tersimpan di Download/BrosurOnTheGo (${res.frontPdfFile.name}, ${res.backPdfFile.name})",
+                                  "PDF tersimpan di Download/BrosurOnTheGo (${res.frontFileName}, ${res.backFileName})",
                                   Toast.LENGTH_SHORT
                               ).show()
                           }
@@ -1949,17 +1932,18 @@ jobs:
                           setTextColor(0xFF0F294A.toInt())
                       }
 
+                      val mime = if (entry.fileType.equals("JPG", ignoreCase = true)) "image/jpeg" else "application/pdf"
                       val f1 = resolveHistoryFile(entry.frontName)
                       val f2 = resolveHistoryFile(entry.backName)
 
                       val tvFront = TextView(this).apply {
-                          text = "▶ Depan (A4): ${entry.frontName}"
+                          text = "▶ Depan: ${entry.frontName}"
                           setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                           setTextColor(0xFF1D4ED8.toInt())
                           setPadding(0, 10, 0, 6)
                           setOnClickListener {
                               if (f1 != null && f1.exists()) {
-                                  openFileDirectly(f1, "application/pdf")
+                                  openFileDirectly(f1, mime)
                               } else {
                                   Toast.makeText(this@MainActivity, "File depan tidak ditemukan", Toast.LENGTH_SHORT).show()
                               }
@@ -1967,13 +1951,13 @@ jobs:
                       }
 
                       val tvBack = TextView(this).apply {
-                          text = "▶ Belakang (A3): ${entry.backName}"
+                          text = "▶ Belakang: ${entry.backName}"
                           setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                           setTextColor(0xFFB91C1C.toInt())
                           setPadding(0, 6, 0, 2)
                           setOnClickListener {
                               if (f2 != null && f2.exists()) {
-                                  openFileDirectly(f2, "application/pdf")
+                                  openFileDirectly(f2, mime)
                               } else {
                                   Toast.makeText(this@MainActivity, "File belakang tidak ditemukan", Toast.LENGTH_SHORT).show()
                               }
@@ -1989,7 +1973,7 @@ jobs:
                   scroll.addView(listLayout)
 
                   AlertDialog.Builder(this)
-                      .setTitle("Histori Ekspor PDF (Klik untuk Buka)")
+                      .setTitle("Histori Ekspor (Klik untuk Buka)")
                       .setView(scroll)
                       .setPositiveButton("Tutup", null)
                       .show()
@@ -2024,7 +2008,8 @@ jobs:
                   executor.execute {
                       try {
                           val assetName = excelManager.findRawExcelAssetName()
-                          val outFile = File(exporter.getDownloadsDir(), "UPDATE_BROSUR_${profileSnapshot.salesName}.xlsx")
+                          val dir = exporter.getDownloadsDir().apply { if (!exists()) mkdirs() }
+                          val outFile = File(dir, "UPDATE_BROSUR_${profileSnapshot.salesName}.xlsx")
                           excelManager.exportUpdatedExcelFromRaw(assetName, outFile, profileSnapshot, snapshot)
                           runOnUiThread {
                               setBusy(false)
@@ -2228,10 +2213,10 @@ jobs:
                   binding.tvOwner.text = "Developer / Owner: MasTiwul"
                   binding.tvVersion.text = "Versi: ${BuildConfig.VERSION_NAME} (Build #${BuildConfig.VERSION_CODE})"
                   binding.tvChangelog.text = """
-                      • Tombol Simpan JPG di layar Preview (tersimpan otomatis ke Galeri / Pictures/BrosurOnTheGo)
+                      • Penyimpanan tunggal anti-dobel di Download/BrosurOnTheGo (PDF & JPG)
+                      • Tombol Simpan JPG di layar Preview untuk cetak borderless di Epson iPrint
                       • Auto-crop kanvas putih PDF via PdfWhiteMarginCropper (margin 10pt)
                       • Kode penanda [APP] hanya di footer, nama sales bersih
-                      • Simpan PDF di Download/BrosurOnTheGo, CS & WA Center terkunci
                   """.trimIndent()
               }
           }
