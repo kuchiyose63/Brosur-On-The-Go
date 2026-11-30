@@ -22,7 +22,7 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Ensure root & app Gradle files exist
+      - name: Configure Gradle project files
         run: |
           cat << 'EOF' > settings.gradle.kts
           pluginManagement {
@@ -58,8 +58,7 @@ jobs:
           EOF
 
           mkdir -p app
-          if [ ! -f app/build.gradle.kts ]; then
-            cat << 'EOF' > app/build.gradle.kts
+          cat << 'EOF' > app/build.gradle.kts
           plugins {
               id("com.android.application")
               id("org.jetbrains.kotlin.android")
@@ -118,8 +117,8 @@ jobs:
               implementation("org.apache.xmlbeans:xmlbeans:5.1.1")
           }
           EOF
-          fi
 
+          echo "=== Files in app/ ==="
           ls -la app/
 
       - name: Ensure gradlew wrapper exists
@@ -130,7 +129,7 @@ jobs:
           chmod +x gradlew
 
       - name: Build Debug APK (Auto Version)
-        run: ./gradlew assembleDebug --stacktrace
+        run: ./gradlew :app:assembleDebug --stacktrace
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
