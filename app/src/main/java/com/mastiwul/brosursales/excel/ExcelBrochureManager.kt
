@@ -14,11 +14,31 @@ class ExcelBrochureManager(private val context: Context) {
     private val formatter = DataFormatter()
 
     /**
-     * Membaca daftar produk terkunci by KODE dari sheet INPUT_SALES
-     * di file master pada assets/ (atau file lokal yang sudah diupdate).
+     * Menyalin file Excel master dari assets/ ke internal storage jika belum ada,
+     * agar bisa dibaca dan diperbarui secara lokal oleh aplikasi.
+     */
+    fun ensureLocalMasterFile(
+        assetFileName: String = "PAS_BROSUR_NEW_PROMO_MASTER_LOCKED-v2.xlsx",
+        localFileName: String = "brosur_active.xlsx"
+    ): File {
+        val outFile = File(context.filesDir, localFileName)
+        if (!outFile.exists()) {
+            context.assets.open(assetFileName).use { input ->
+                FileOutputStream(outFile).use { output ->
+                    input.copyTo(output)
+                }
+            }
+        }
+        return outFile
+    }
+
+    /**
+     * Membaca daftar 237 produk terkunci by KODE dari sheet INPUT_SALES.
      */
     fun loadLockedProductsFromFile(file: File): List<ProductItem> {
         val result = mutableListOf<ProductItem>()
+        if (!file.exists()) return result
+
         file.inputStream().use { input ->
             WorkbookFactory.create(input).use { wb ->
                 val sheet = wb.getSheet("INPUT_SALES") ?: return emptyList()
@@ -100,7 +120,7 @@ class ExcelBrochureManager(private val context: Context) {
      * serta identitas sales (Nama, No. Telp, ID, Watermark) pada sheet INPUT_SALES.
      */
     fun exportUpdatedExcel(
-        masterAssetName: String,
+        masterAssetName: String = "PAS_BROSUR_NEW_PROMO_MASTER_LOCKED-v2.xlsx",
         outputFile: File,
         profile: SalesProfile,
         products: List<ProductItem>
@@ -131,7 +151,7 @@ class ExcelBrochureManager(private val context: Context) {
                     }
                 }
 
-                // Paksa evaluasi ulang formula saat dibuka di Excel/WPS
+                // Evaluasi ulang formula agar nilai tersinkronisasi saat dibuka di Excel/WPS
                 wb.creationHelper.createFormulaEvaluator().evaluateAll()
 
                 FileOutputStream(outputFile).use { out ->
