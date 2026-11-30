@@ -147,8 +147,9 @@ jobs:
             mv -f BrochureModels.kt app/src/main/java/com/mastiwul/brosursales/model/
           fi
 
-          # Pindahkan ExcelBrochureManager.kt ke excel/ dan paksa baris package-nya sesuai
-          FOUND_EXCEL=$(find . -maxdepth 8 -name "ExcelBrochureManager.kt" | head -n 1)
+          # Cari ExcelBrochureManager.kt tanpa batas kedalaman folder, pindahkan ke excel/, dan perbaiki package
+          FOUND_EXCEL=$(find . -not -path '*/.*' -name "*ExcelBrochureManager*.kt" | head -n 1)
+          echo "Found ExcelBrochureManager at: $FOUND_EXCEL"
           if [ -n "$FOUND_EXCEL" ]; then
             TARGET_EXCEL="app/src/main/java/com/mastiwul/brosursales/excel/ExcelBrochureManager.kt"
             if [ "$FOUND_EXCEL" != "./$TARGET_EXCEL" ] && [ "$FOUND_EXCEL" != "$TARGET_EXCEL" ]; then
@@ -160,6 +161,7 @@ jobs:
             else
               sed -i '1i package com.mastiwul.brosursales.excel' "$TARGET_EXCEL"
             fi
+            head -n 5 "$TARGET_EXCEL"
           fi
 
           # Sinkronkan activity_about.xml dan AboutActivity.kt agar ID view cocok
