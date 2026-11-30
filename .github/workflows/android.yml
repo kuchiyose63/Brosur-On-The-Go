@@ -141,7 +141,7 @@ jobs:
           }
           EOF
 
-      - name: Step 2 - Prepare folders & write Excel, AutoCrop & PDF Export classes
+      - name: Step 2 - Prepare folders & write Excel, AutoCrop & Export classes
         run: |
           mkdir -p app/src/main/java/com/mastiwul/brosursales/auth
           mkdir -p app/src/main/java/com/mastiwul/brosursales/about
@@ -769,6 +769,7 @@ jobs:
           import android.content.ContentValues
           import android.content.Context
           import android.graphics.Bitmap
+          import android.graphics.Color
           import android.graphics.pdf.PdfRenderer
           import android.os.Build
           import android.os.Environment
@@ -782,7 +783,9 @@ jobs:
           import org.json.JSONArray
           import org.json.JSONObject
           import java.io.BufferedReader
+          import java.io.ByteArrayOutputStream
           import java.io.File
+          import java.io.FileOutputStream
           import java.io.InputStreamReader
           import java.io.OutputStreamWriter
           import java.net.HttpURLConnection
@@ -872,11 +875,13 @@ jobs:
                           PdfRenderer(pfd).use { renderer ->
                               for (i in 0 until renderer.pageCount) {
                                   renderer.openPage(i).use { page ->
-                                      val scale = (maxWidthPx.toFloat() / page.width.coerceAtLeast(1)).coerceIn(1.0f, 3.0f)
+                                      val scale = (maxWidthPx.toFloat() / page.width.coerceAtLeast(1)).coerceIn(1.0f, 4.0f)
                                       val w = (page.width * scale).toInt().coerceAtLeast(1)
                                       val h = (page.height * scale).toInt().coerceAtLeast(1)
-                                      val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                                      page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                      val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+                                          eraseColor(Color.WHITE)
+                                      }
+                                      page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
                                       outBitmaps.add(bmp)
                                   }
                               }
@@ -886,6 +891,65 @@ jobs:
                       tempPdf.delete()
                   }
                   return outBitmaps
+              }
+
+              fun savePreviewJpgPair(
+                  frontPdfBytes: ByteArray,
+                  backPdfBytes: ByteArray,
+                  profile: SalesProfile
+              ): Pair<String, String> {
+                  val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+                  val safeName = profile.salesName.replace(Regex("[^A-Za-z0-9_-]"), "_")
+                  val frontName = "1_DEPAN_MODEL1_${safeName}_${stamp}.jpg"
+                  val backName = "2_BELAKANG_DATA_${safeName}_${stamp}.jpg"
+
+                  val frontBmp = renderPdfBytesToBitmaps(frontPdfBytes, maxWidthPx = 2200).firstOrNull()
+                      ?: throw IllegalStateException("Gagal merender gambar halaman depan")
+                  val backBmp = renderPdfBytesToBitmaps(backPdfBytes, maxWidthPx = 2400).firstOrNull()
+                      ?: throw IllegalStateException("Gagal merender gambar halaman belakang")
+
+                  try {
+                      saveBitmapAsJpg(frontName, frontBmp)
+                      saveBitmapAsJpg(backName, backBmp)
+                  } finally {
+                      if (!frontBmp.isRecycled) frontBmp.recycle()
+                      if (!backBmp.isRecycled) backBmp.recycle()
+                  }
+
+                  return frontName to backName
+              }
+
+              private fun saveBitmapAsJpg(displayName: String, bitmap: Bitmap) {
+                  val baos = ByteArrayOutputStream()
+                  bitmap.compress(Bitmap.CompressFormat.JPEG, 95, baos)
+                  val jpgBytes = baos.toByteArray()
+
+                  File(getDownloadsDir(), displayName).writeBytes(jpgBytes)
+
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                          val values = ContentValues().apply {
+                              put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                              put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                              put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/BrosurOnTheGo")
+                              put(MediaStore.Images.Media.IS_PENDING, 1)
+                          }
+                          val resolver = context.contentResolver
+                          val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                          if (uri != null) {
+                              resolver.openOutputStream(uri)?.use { out -> out.write(jpgBytes) }
+                              values.clear()
+                              values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                              resolver.update(uri, values, null, null)
+                          }
+                      } else {
+                          val picDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "BrosurOnTheGo").apply {
+                              if (!exists()) mkdirs()
+                          }
+                          FileOutputStream(File(picDir, displayName)).use { out -> out.write(jpgBytes) }
+                      }
+                  } catch (_: Exception) {
+                  }
               }
 
               fun exportSeparatePdfViaDrive(products: List<ProductItem>, profile: SalesProfile): DualPdfExportResult {
@@ -1618,7 +1682,7 @@ jobs:
 
                           runOnUiThread {
                               setBusy(false)
-                              displayRenderedPagesDialog(frontBitmaps, backBitmaps)
+                              displayRenderedPagesDialog(frontPdfBytes, backPdfBytes, frontBitmaps, backBitmaps)
                           }
                       } catch (e: Exception) {
                           runOnUiThread {
@@ -1629,7 +1693,12 @@ jobs:
                   }
               }
 
-              private fun displayRenderedPagesDialog(frontBitmaps: List<Bitmap>, backBitmaps: List<Bitmap>) {
+              private fun displayRenderedPagesDialog(
+                  frontPdfBytes: ByteArray,
+                  backPdfBytes: ByteArray,
+                  frontBitmaps: List<Bitmap>,
+                  backBitmaps: List<Bitmap>
+              ) {
                   val allBitmaps = frontBitmaps + backBitmaps
                   if (allBitmaps.isEmpty()) {
                       Toast.makeText(this, "Halaman preview kosong", Toast.LENGTH_SHORT).show()
@@ -1687,10 +1756,32 @@ jobs:
                   container.addView(tabRow)
                   container.addView(scroll)
 
+                  val profileSnapshot = salesProfile
                   val dialog = AlertDialog.Builder(this)
                       .setTitle("Preview Hasil PDF")
                       .setView(container)
                       .setPositiveButton("Export PDF") { _, _ -> runPdfExport() }
+                      .setNeutralButton("Simpan JPG") { _, _ ->
+                          setBusy(true, "Menyimpan gambar JPG ke Galeri...")
+                          executor.execute {
+                              try {
+                                  val (fJpg, bJpg) = exporter.savePreviewJpgPair(frontPdfBytes, backPdfBytes, profileSnapshot)
+                                  runOnUiThread {
+                                      setBusy(false)
+                                      Toast.makeText(
+                                          this,
+                                          "JPG tersimpan di Galeri / Pictures/BrosurOnTheGo ($fJpg, $bJpg)",
+                                          Toast.LENGTH_SHORT
+                                      ).show()
+                                  }
+                              } catch (e: Exception) {
+                                  runOnUiThread {
+                                      setBusy(false)
+                                      Toast.makeText(this, "Gagal simpan JPG: ${e.message}", Toast.LENGTH_SHORT).show()
+                                  }
+                              }
+                          }
+                      }
                       .setNegativeButton("Tutup", null)
                       .create()
 
@@ -2137,10 +2228,10 @@ jobs:
                   binding.tvOwner.text = "Developer / Owner: MasTiwul"
                   binding.tvVersion.text = "Versi: ${BuildConfig.VERSION_NAME} (Build #${BuildConfig.VERSION_CODE})"
                   binding.tvChangelog.text = """
+                      • Tombol Simpan JPG di layar Preview (tersimpan otomatis ke Galeri / Pictures/BrosurOnTheGo)
                       • Auto-crop kanvas putih PDF via PdfWhiteMarginCropper (margin 10pt)
-                      • Watermark baris bawah dihapus, diganti kode penanda [APP] di footer
-                      • Preview menampilkan visual PDF yang sudah di-crop sama persis dengan hasil unduhan
-                      • Simpan 1 lokasi di Download/BrosurOnTheGo, CS & WA Center terkunci
+                      • Kode penanda [APP] hanya di footer, nama sales bersih
+                      • Simpan PDF di Download/BrosurOnTheGo, CS & WA Center terkunci
                   """.trimIndent()
               }
           }
