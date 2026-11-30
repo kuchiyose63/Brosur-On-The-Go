@@ -158,7 +158,7 @@ jobs:
           find app/src/main/java -type f -name "BrochureExporter.kt" ! -path "*/export/BrochureExporter.kt" -delete
           find app/src/main/java -type f -name "ProductPriceAdapter.kt" ! -path "*/ui/ProductPriceAdapter.kt" -delete
 
-          # 1. ExcelBrochureManager: hanya mengubah value harga, keterangan, nama sales & nomor HP pada workbook .xlsx
+          # 1. ExcelBrochureManager: menjaga WA Center tetap 0857-1719-2021, hanya ganti nomor sales, nama sales, harga & keterangan
           cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/excel/ExcelBrochureManager.kt
           package com.mastiwul.brosursales.excel
 
@@ -183,6 +183,10 @@ jobs:
               private val productCodeRegex = Regex("^[A-Z]{1,6}[0-9]{1,5}[A-Z0-9]{0,4}$")
               private val cacheFile = File(context.filesDir, "products_cache_v3.json")
               private val profilePrefs = context.getSharedPreferences("brosur_sales_profile", Context.MODE_PRIVATE)
+
+              companion object {
+                  const val WA_CENTER_NUMBER = "0857-1719-2021"
+              }
 
               fun loadSalesProfile(): SalesProfile {
                   return SalesProfile(
@@ -434,6 +438,13 @@ jobs:
                   return updated
               }
 
+              /**
+               * Menimpa hanya value sel yang diizinkan:
+               * - Nama sales (mengganti nama sales lama, tanpa menyentuh teks WA Center)
+               * - Nomor telp sales (mengganti nomor sales lama, TIDAK mengganti nomor WA Center 0857-1719-2021)
+               * - Nomor WA Center dipastikan tetap 0857-1719-2021
+               * - Harga produk & keterangan paket data
+               */
               fun exportUpdatedExcelFromRaw(
                   rawAssetName: String,
                   outputFile: File,
@@ -454,12 +465,22 @@ jobs:
                                   val text = getCellString(cell).trim()
                                   val upper = text.uppercase()
 
+                                  // Jaga nomor WA Center tetap 0857-1719-2021
+                                  if (text.contains("0857-1719-2021") || text.contains("085717192021")) {
+                                      cell.setCellValue(
+                                          text.replace("085717192021", WA_CENTER_NUMBER)
+                                              .replace("0857-1719-2021", WA_CENTER_NUMBER)
+                                      )
+                                  }
+
                                   if (upper.contains("RAMLI") || upper.contains("YONO")) {
                                       cell.setCellValue(
                                           text.replace("RAMLI", profile.salesName, ignoreCase = true)
                                               .replace("YONO", profile.salesName, ignoreCase = true)
                                       )
                                   }
+
+                                  // Hanya ganti nomor telepon sales (bukan nomor WA Center)
                                   if (text.contains("0889-9422-5695") || text.contains("0838-0643-3501") || text.contains("085813141516")) {
                                       cell.setCellValue(
                                           text.replace("0889-9422-5695", profile.salesPhone)
@@ -586,7 +607,7 @@ jobs:
           }
           EOF
 
-          # 2. BrochureExporter: Mengirim .xlsx ter-update ke endpoint Google Drive / Apps Script lalu mengunduh 2 file terpisah
+          # 2. BrochureExporter: Simpan ke folder publik & app-specific + render JPG penuh sampai ke tepi
           cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/export/BrochureExporter.kt
           package com.mastiwul.brosursales.export
 
@@ -617,7 +638,9 @@ jobs:
 
           data class DualExportResult(
               val frontFile: File,
-              val backFile: File
+              val backFile: File,
+              val frontDisplayPath: String,
+              val backDisplayPath: String
           )
 
           class BrochureExporter(
@@ -660,14 +683,21 @@ jobs:
                   val frontName = json.optString("frontFileName", "1_DEPAN_MODEL1_${safeName}_${stamp}.pdf")
                   val backName = json.optString("backFileName", "2_BELAKANG_DATA_${safeName}_${stamp}.pdf")
 
-                  val frontPdf = File(outDir, frontName).apply {
-                      writeBytes(Base64.decode(json.getString("frontPdfBase64"), Base64.DEFAULT))
-                  }
-                  val backPdf = File(outDir, backName).apply {
-                      writeBytes(Base64.decode(json.getString("backPdfBase64"), Base64.DEFAULT))
-                  }
+                  val frontBytes = Base64.decode(json.getString("frontPdfBase64"), Base64.DEFAULT)
+                  val backBytes = Base64.decode(json.getString("backPdfBase64"), Base64.DEFAULT)
 
-                  return DualExportResult(frontFile = frontPdf, backFile = backPdf)
+                  val frontPdf = File(outDir, frontName).apply { writeBytes(frontBytes) }
+                  val backPdf = File(outDir, backName).apply { writeBytes(backBytes) }
+
+                  val frontPublicPath = savePdfToDownloads(frontName, frontBytes) ?: frontPdf.absolutePath
+                  val backPublicPath = savePdfToDownloads(backName, backBytes) ?: backPdf.absolutePath
+
+                  return DualExportResult(
+                      frontFile = frontPdf,
+                      backFile = backPdf,
+                      frontDisplayPath = "$frontPublicPath\n(App: ${frontPdf.absolutePath})",
+                      backDisplayPath = "$backPublicPath\n(App: ${backPdf.absolutePath})"
+                  )
               }
 
               fun exportSeparateJpgViaDrive(products: List<ProductItem>, profile: SalesProfile): DualExportResult {
@@ -681,27 +711,35 @@ jobs:
 
                   val frontJpg = File(outDir, frontJpgName)
                   renderFirstPagePdfToJpg(pdfPair.frontFile, frontJpg)
-                  saveJpgToGallery(frontJpg, frontJpgName)
+                  val frontGalleryPath = saveJpgToGallery(frontJpg, frontJpgName) ?: frontJpg.absolutePath
 
                   val backJpg = File(outDir, backJpgName)
                   renderFirstPagePdfToJpg(pdfPair.backFile, backJpg)
-                  saveJpgToGallery(backJpg, backJpgName)
+                  val backGalleryPath = saveJpgToGallery(backJpg, backJpgName) ?: backJpg.absolutePath
 
-                  return DualExportResult(frontFile = frontJpg, backFile = backJpg)
+                  return DualExportResult(
+                      frontFile = frontJpg,
+                      backFile = backJpg,
+                      frontDisplayPath = "$frontGalleryPath\n(App: ${frontJpg.absolutePath})",
+                      backDisplayPath = "$backGalleryPath\n(App: ${backJpg.absolutePath})"
+                  )
               }
 
               private fun renderFirstPagePdfToJpg(pdfFile: File, outJpg: File) {
                   val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
                   val renderer = PdfRenderer(pfd)
                   val page = renderer.openPage(0)
-                  val scale = 2.5f
-                  val width = (page.width * scale).toInt().coerceAtLeast(1200)
-                  val height = (page.height * scale).toInt().coerceAtLeast(1697)
+
+                  // Render penuh mengikuti rasio & ukuran halaman PDF agar tidak terpotong di tepi
+                  val scale = 3.0f
+                  val width = (page.width * scale).toInt().coerceAtLeast(1)
+                  val height = (page.height * scale).toInt().coerceAtLeast(1)
+
                   val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                   bitmap.eraseColor(android.graphics.Color.WHITE)
-                  page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                  page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
                   FileOutputStream(outJpg).use { out ->
-                      bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                      bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
                   }
                   bitmap.recycle()
                   page.close()
@@ -709,27 +747,57 @@ jobs:
                   pfd.close()
               }
 
-              private fun saveJpgToGallery(jpgFile: File, displayName: String) {
-                  try {
-                      val values = ContentValues().apply {
-                          put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
-                          put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+              private fun savePdfToDownloads(displayName: String, pdfBytes: ByteArray): String? {
+                  return try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                          val values = ContentValues().apply {
+                              put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+                              put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
+                              put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/BrosurOnTheGo")
+                              put(MediaStore.Downloads.IS_PENDING, 1)
+                          }
+                          val resolver = context.contentResolver
+                          val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+                          resolver.openOutputStream(uri)?.use { out -> out.write(pdfBytes) }
+                          values.clear()
+                          values.put(MediaStore.Downloads.IS_PENDING, 0)
+                          resolver.update(uri, values, null, null)
+                          "Internal Storage/Download/BrosurOnTheGo/$displayName"
+                      } else {
+                          val dlDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "BrosurOnTheGo").apply { mkdirs() }
+                          val f = File(dlDir, displayName).apply { writeBytes(pdfBytes) }
+                          f.absolutePath
+                      }
+                  } catch (_: Exception) {
+                      null
+                  }
+              }
+
+              private fun saveJpgToGallery(jpgFile: File, displayName: String): String? {
+                  return try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                          val values = ContentValues().apply {
+                              put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                              put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
                               put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/BrosurOnTheGo")
                               put(MediaStore.Images.Media.IS_PENDING, 1)
                           }
-                      }
-                      val resolver = context.contentResolver
-                      val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
-                      resolver.openOutputStream(uri)?.use { out ->
-                          out.write(jpgFile.readBytes())
-                      }
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                          val resolver = context.contentResolver
+                          val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+                          resolver.openOutputStream(uri)?.use { out ->
+                              out.write(jpgFile.readBytes())
+                          }
                           values.clear()
                           values.put(MediaStore.Images.Media.IS_PENDING, 0)
                           resolver.update(uri, values, null, null)
+                          "Internal Storage/Pictures/BrosurOnTheGo/$displayName"
+                      } else {
+                          val picDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "BrosurOnTheGo").apply { mkdirs() }
+                          val f = File(picDir, displayName).apply { writeBytes(jpgFile.readBytes()) }
+                          f.absolutePath
                       }
                   } catch (_: Exception) {
+                      null
                   }
               }
 
@@ -951,7 +1019,7 @@ jobs:
           }
           EOF
 
-          # 4. Layout & MainActivity
+          # 4. Layout & MainActivity (menampilkan path lengkap file saat sukses ekspor)
           cat << 'EOF' > app/src/main/res/layout/activity_main.xml
           <?xml version="1.0" encoding="utf-8"?>
           <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
@@ -1442,9 +1510,17 @@ jobs:
                       "Kirim / Buka File 2 (Belakang)",
                       "Bagikan 2 File Sekaligus (Depan & Belakang)"
                   )
+                  val detailMessage = """
+                      1. ${res.frontFile.name}
+                      Path: ${res.frontDisplayPath}
+
+                      2. ${res.backFile.name}
+                      Path: ${res.backDisplayPath}
+                  """.trimIndent()
+
                   AlertDialog.Builder(this)
                       .setTitle("Ekspor Berhasil (2 File Terpisah)")
-                      .setMessage("1. ${res.frontFile.name}\n2. ${res.backFile.name}")
+                      .setMessage(detailMessage)
                       .setItems(options) { _, which ->
                           when (which) {
                               0 -> shareSingleFile(res.frontFile, mimeType)
@@ -1511,7 +1587,7 @@ jobs:
                       setText(salesProfile.salesName)
                   }
                   val etPhone = EditText(this).apply {
-                      hint = "Nomor Telp / WA"
+                      hint = "Nomor Telp Sales (WA Center tetap ${ExcelBrochureManager.WA_CENTER_NUMBER})"
                       setText(salesProfile.salesPhone)
                   }
                   val cbWatermark = CheckBox(this).apply {
@@ -1523,7 +1599,7 @@ jobs:
                   layout.addView(cbWatermark)
 
                   AlertDialog.Builder(this)
-                      .setTitle("Identitas Sales di Brosur")
+                      .setTitle("Identitas Sales (WA Center Tetap)")
                       .setView(layout)
                       .setPositiveButton("Simpan") { _, _ ->
                           salesProfile = salesProfile.copy(
@@ -1683,9 +1759,9 @@ jobs:
                   binding.tvOwner.text = "Developer / Owner: MasTiwul"
                   binding.tvVersion.text = "Versi: ${BuildConfig.VERSION_NAME} (Build #${BuildConfig.VERSION_CODE})"
                   binding.tvChangelog.text = """
-                      • Edit value harga, keterangan, nama sales & nomor HP pada workbook .xlsx tanpa mengubah tata letak/ikon
-                      • Render 2 file terpisah (Depan & Belakang) lewat Google Drive / Apps Script tanpa login akun sales di HP
-                      • Filter berdasarkan Sheet & Sub-Judul Kolom dengan cache lokal cepat
+                      • Edit value harga, keterangan, nama sales & nomor HP sales (WA Center 0857-1719-2021 tetap)
+                      • Render 2 file terpisah (Depan A4 & Belakang DATA A3) penuh sampai ke tepi
+                      • Menampilkan path lokasi simpan PDF & JPG saat ekspor berhasil
                   """.trimIndent()
               }
           }
