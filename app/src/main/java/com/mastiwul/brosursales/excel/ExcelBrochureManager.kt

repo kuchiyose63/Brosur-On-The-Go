@@ -13,13 +13,22 @@ class ExcelBrochureManager(private val context: Context) {
 
     private val formatter = DataFormatter()
 
+    private data class CellLocation(
+        val sheetName: String,
+        val priceRow: Int,
+        val priceCol: Int,
+        val descRow: Int? = null,
+        val descCol: Int? = null
+    )
+
+    private val codeLocations = mutableMapOf<String, CellLocation>()
+
     /**
-     * Menyalin file Excel master dari assets/ ke internal storage jika belum ada,
-     * agar bisa dibaca dan diperbarui secara lokal oleh aplikasi.
+     * Memastikan file mentah asli dari assets/ tersedia di penyimpanan internal aplikasi.
      */
     fun ensureLocalMasterFile(
-        assetFileName: String = "PAS_BROSUR_NEW_PROMO_MASTER_LOCKED-v2.xlsx",
-        localFileName: String = "brosur_active.xlsx"
+        assetFileName: String = "PAS_BROSUR_ NEW PROMO - copy app-1.xlsx",
+        localFileName: String = "raw_brosur_active.xlsx"
     ): File {
         val outFile = File(context.filesDir, localFileName)
         if (!outFile.exists()) {
@@ -33,50 +42,133 @@ class ExcelBrochureManager(private val context: Context) {
     }
 
     /**
-     * Membaca daftar 237 produk terkunci by KODE dari sheet INPUT_SALES.
+     * Memindai langsung sheet asli ('MODEL1' dan 'DATA(ini yg update)')
+     * dari file mentah dan mengunci setiap produk berdasarkan KODE uniknya.
      */
-    fun loadLockedProductsFromFile(file: File): List<ProductItem> {
-        val result = mutableListOf<ProductItem>()
-        if (!file.exists()) return result
+    fun loadLockedProductsFromRawFile(file: File): List<ProductItem> {
+        val items = mutableListOf<ProductItem>()
+        codeLocations.clear()
+        if (!file.exists()) return items
 
         file.inputStream().use { input ->
             WorkbookFactory.create(input).use { wb ->
-                val sheet = wb.getSheet("INPUT_SALES") ?: return emptyList()
-
-                // Data produk pada sheet INPUT_SALES dimulai dari baris ke-13 (index 12)
-                for (r in 12..sheet.lastRowNum) {
-                    val row = sheet.getRow(r) ?: continue
-                    val code = formatter.formatCellValue(row.getCell(1)).trim() // Kolom B: KODE (LOCKED)
-                    if (code.isBlank()) continue
-
-                    val sheetTarget = formatter.formatCellValue(row.getCell(2)).trim() // Kolom C
-                    val category = formatter.formatCellValue(row.getCell(3)).trim()    // Kolom D
-                    val defaultPrice = parseLongSafe(formatter.formatCellValue(row.getCell(4))) // Kolom E
-                    val currentPrice = parseLongSafe(formatter.formatCellValue(row.getCell(5))) // Kolom F
-                    val description = formatter.formatCellValue(row.getCell(6)).trim()  // Kolom G
-                    val editableFlag = formatter.formatCellValue(row.getCell(7)).trim()  // Kolom H
-
-                    result.add(
-                        ProductItem(
-                            code = code,
-                            sheetTarget = sheetTarget,
-                            category = category,
-                            operator = category.substringBefore(" - ").ifBlank { category },
-                            defaultPrice = defaultPrice,
-                            price = if (currentPrice > 0L) currentPrice else defaultPrice,
-                            description = description,
-                            isDescriptionEditable = editableFlag.equals("YA", ignoreCase = true)
-                        )
+                // 1. Scan sheet MODEL1 (3 blok kolom: A-C, E-G, I-K)
+                wb.getSheet("MODEL1")?.let { ws1 ->
+                    val blocksM1 = listOf(
+                        Triple(0, 1, 2), // A: cat/opr, B: code, C: price
+                        Triple(4, 5, 6), // E: cat/opr, F: code, G: price
+                        Triple(8, 9, 10) // I: cat/opr, J: code, K: price
                     )
+                    for ((cCat, cCode, cPrice) in blocksM1) {
+                        var currSection = ""
+                        var currOpr = ""
+                        for (r in 4 until minOf(60, ws1.physicalNumberOfRows + 10)) {
+                            val row = ws1.getRow(r) ?: continue
+                            val catTxt = formatter.formatCellValue(row.getCell(cCat)).trim()
+                            val codeTxt = formatter.formatCellValue(row.getCell(cCode)).trim()
+                            val priceVal = parseLongSafe(formatter.formatCellValue(row.getCell(cPrice)))
+
+                            if (catTxt.isNotEmpty() && catTxt !in setOf(
+                                    "OPERATOR", "NAMA", "DRIVER", "CUSTOMER",
+                                    "GOPAY CUSTOMER", "TOPUP OVO", "TOPUP",
+                                    "Produk Lengkap di aplikasi BEPS"
+                                )
+                            ) {
+                                if (catTxt.contains("SALDO") || catTxt.contains("PULSA") ||
+                                    catTxt.contains("PAKET") || catTxt.contains("BAYAR")
+                                ) {
+                                    currSection = catTxt
+                                    currOpr = catTxt
+                                } else {
+                                    currOpr = catTxt
+                                }
+                            }
+
+                            if (codeTxt.isNotEmpty() && priceVal >= 1000L && !codeLocations.containsKey(codeTxt)) {
+                                val sectionLabel = currSection.ifEmpty { currOpr }
+                                codeLocations[codeTxt] = CellLocation(
+                                    sheetName = "MODEL1",
+                                    priceRow = r,
+                                    priceCol = cPrice
+                                )
+                                items.add(
+                                    ProductItem(
+                                        code = codeTxt,
+                                        sheetTarget = "MODEL1",
+                                        category = sectionLabel,
+                                        operator = currOpr.ifEmpty { sectionLabel },
+                                        defaultPrice = priceVal,
+                                        price = priceVal,
+                                        description = "${currOpr.ifEmpty { sectionLabel }} ($codeTxt)",
+                                        isDescriptionEditable = false
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 2. Scan sheet DATA(ini yg update) (2 blok kolom: A-D dan F-I)
+                val dataSheetName = "DATA(ini yg update)"
+                wb.getSheet(dataSheetName)?.let { ws2 ->
+                    val blocksData = listOf(
+                        listOf(0, 1, 2, 3), // A: opr, B: code, C: price, D: ket
+                        listOf(5, 6, 7, 8)  // F: opr, G: code, H: price, I: ket
+                    )
+                    for (blk in blocksData) {
+                        val cOpr = blk[0]
+                        val cCode = blk[1]
+                        val cPrice = blk[2]
+                        val cKet = blk[3]
+                        var currOpr = ""
+                        var currSub = ""
+
+                        for (r in 2 until minOf(78, ws2.physicalNumberOfRows + 10)) {
+                            val row = ws2.getRow(r) ?: continue
+                            val oprTxt = formatter.formatCellValue(row.getCell(cOpr)).trim()
+                            val codeTxt = formatter.formatCellValue(row.getCell(cCode)).trim()
+                            val rawPriceStr = formatter.formatCellValue(row.getCell(cPrice)).trim()
+                            val priceVal = parseLongSafe(rawPriceStr)
+                            val descTxt = formatter.formatCellValue(row.getCell(cKet)).trim()
+
+                            if (oprTxt.isNotEmpty()) {
+                                currOpr = oprTxt
+                            }
+                            if (codeTxt.isNotEmpty() && priceVal < 1000L) {
+                                currSub = codeTxt
+                            }
+                            if (codeTxt.isNotEmpty() && priceVal >= 1000L && !codeLocations.containsKey(codeTxt)) {
+                                val catLabel = currSub.ifEmpty { currOpr }
+                                codeLocations[codeTxt] = CellLocation(
+                                    sheetName = dataSheetName,
+                                    priceRow = r,
+                                    priceCol = cPrice,
+                                    descRow = r,
+                                    descCol = cKet
+                                )
+                                items.add(
+                                    ProductItem(
+                                        code = codeTxt,
+                                        sheetTarget = dataSheetName,
+                                        category = catLabel,
+                                        operator = currOpr.ifEmpty { catLabel },
+                                        defaultPrice = priceVal,
+                                        price = priceVal,
+                                        description = descTxt,
+                                        isDescriptionEditable = true
+                                    )
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
-        return result
+        return items
     }
 
     /**
-     * Mengimpor file .xlsx eksternal milik sales dan mencocokkan nilai berdasarkan KODE (Kolom B).
-     * Kode yang tidak dikenali atau baris kosong diabaikan agar data tetap aman.
+     * Mengimpor file .xlsx eksternal milik sales dan mencocokkan nilai berdasarkan KODE.
      */
     fun importPricesByCode(uri: Uri, currentList: List<ProductItem>): List<ProductItem> {
         val priceMap = mutableMapOf<String, Long>()
@@ -84,75 +176,75 @@ class ExcelBrochureManager(private val context: Context) {
 
         context.contentResolver.openInputStream(uri)?.use { input ->
             WorkbookFactory.create(input).use { wb ->
-                val sheet = wb.getSheet("INPUT_SALES") ?: wb.getSheetAt(0)
-                for (r in 12..sheet.lastRowNum) {
-                    val row = sheet.getRow(r) ?: continue
-                    val code = formatter.formatCellValue(row.getCell(1)).trim()
-                    if (code.isBlank()) continue
-
-                    val rawPrice = formatter.formatCellValue(row.getCell(5))
-                    val parsedPrice = parseLongSafe(rawPrice)
-                    if (parsedPrice > 0L) {
-                        priceMap[code] = parsedPrice
-                    }
-
-                    val desc = formatter.formatCellValue(row.getCell(6)).trim()
-                    if (desc.isNotBlank()) {
-                        descMap[code] = desc
+                for (sIdx in 0 until wb.numberOfSheets) {
+                    val sheet = wb.getSheetAt(sIdx)
+                    for (r in 0..sheet.lastRowNum) {
+                        val row = sheet.getRow(r) ?: continue
+                        for (c in 0 until row.lastCellNum) {
+                            val candidateCode = formatter.formatCellValue(row.getCell(c)).trim()
+                            if (codeLocations.containsKey(candidateCode)) {
+                                val nextVal = parseLongSafe(formatter.formatCellValue(row.getCell(c + 1)))
+                                if (nextVal >= 1000L) {
+                                    priceMap[candidateCode] = nextVal
+                                }
+                                val descVal = formatter.formatCellValue(row.getCell(c + 2)).trim()
+                                if (descVal.isNotEmpty()) {
+                                    descMap[candidateCode] = descVal
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
         return currentList.map { item ->
-            val updatedPrice = priceMap[item.code] ?: item.price
-            val updatedDesc = if (item.isDescriptionEditable && descMap.containsKey(item.code)) {
+            val newPrice = priceMap[item.code] ?: item.price
+            val newDesc = if (item.isDescriptionEditable && descMap.containsKey(item.code)) {
                 descMap[item.code]!!
             } else {
                 item.description
             }
-            item.copy(price = updatedPrice, description = updatedDesc)
+            item.copy(price = newPrice, description = newDesc)
         }
     }
 
     /**
-     * Mengekspor file .xlsx siap pakai dengan harga & keterangan yang sudah dicocokkan by KODE,
-     * serta identitas sales (Nama, No. Telp, ID, Watermark) pada sheet INPUT_SALES.
+     * Mengekspor salinan file .xlsx dari file mentah asli dengan harga & keterangan
+     * yang ditulis ulang persis pada sel KODE yang cocok.
      */
-    fun exportUpdatedExcel(
-        masterAssetName: String = "PAS_BROSUR_NEW_PROMO_MASTER_LOCKED-v2.xlsx",
+    fun exportUpdatedExcelFromRaw(
+        rawAssetName: String = "PAS_BROSUR_ NEW PROMO - copy app-1.xlsx",
         outputFile: File,
         profile: SalesProfile,
         products: List<ProductItem>
     ): File {
+        if (codeLocations.isEmpty()) {
+            loadLockedProductsFromRawFile(ensureLocalMasterFile(rawAssetName))
+        }
         val byCode = products.associateBy { it.code }
 
-        context.assets.open(masterAssetName).use { input ->
+        context.assets.open(rawAssetName).use { input ->
             WorkbookFactory.create(input).use { wb ->
-                val ctrlSheet = wb.getSheet("INPUT_SALES")
-                if (ctrlSheet != null) {
-                    // Update profil sales pada kolom C (index 2)
-                    ctrlSheet.getRow(4)?.getCell(2)?.setCellValue(profile.salesName)
-                    ctrlSheet.getRow(5)?.getCell(2)?.setCellValue(profile.salesPhone)
-                    ctrlSheet.getRow(6)?.getCell(2)?.setCellValue(profile.salesId)
-                    ctrlSheet.getRow(7)?.getCell(2)?.setCellValue(if (profile.showWatermark) "YA" else "TIDAK")
-                    ctrlSheet.getRow(8)?.getCell(2)?.setCellValue(profile.globalMarkup.toDouble())
+                for ((code, item) in byCode) {
+                    val loc = codeLocations[code] ?: continue
+                    val sheet = wb.getSheet(loc.sheetName) ?: continue
+                    val row = sheet.getRow(loc.priceRow) ?: continue
 
-                    // Update harga & keterangan berdasarkan pencocokan KODE (Kolom B / index 1)
-                    for (r in 12..ctrlSheet.lastRowNum) {
-                        val row = ctrlSheet.getRow(r) ?: continue
-                        val code = formatter.formatCellValue(row.getCell(1)).trim()
-                        val matched = byCode[code] ?: continue
+                    val finalPrice = item.price + profile.globalMarkup
+                    row.getCell(loc.priceCol)?.setCellValue(finalPrice.toDouble())
 
-                        row.getCell(5)?.setCellValue(matched.price.toDouble()) // Kolom F: HARGA JUAL
-                        if (matched.isDescriptionEditable) {
-                            row.getCell(6)?.setCellValue(matched.description) // Kolom G: KETERANGAN
-                        }
+                    if (item.isDescriptionEditable && loc.descRow != null && loc.descCol != null) {
+                        wb.getSheet(loc.sheetName)?.getRow(loc.descRow)?.getCell(loc.descCol)
+                            ?.setCellValue(item.description)
                     }
                 }
 
-                // Evaluasi ulang formula agar nilai tersinkronisasi saat dibuka di Excel/WPS
-                wb.creationHelper.createFormulaEvaluator().evaluateAll()
+                // Update blok nama/kontak sales pada MODEL1 jika tersedia (J65 = row 64 col 9, J66 = row 65 col 9)
+                wb.getSheet("MODEL1")?.let { ws1 ->
+                    ws1.getRow(64)?.getCell(9)?.setCellValue(profile.salesName)
+                    ws1.getRow(65)?.getCell(9)?.setCellValue(profile.salesPhone)
+                }
 
                 FileOutputStream(outputFile).use { out ->
                     wb.write(out)
