@@ -1,318 +1,256 @@
 package com.mastiwul.brosursales.export
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Typeface
-import android.graphics.pdf.PdfDocument
+import android.graphics.pdf.PdfRenderer
+import android.os.Build
+import android.os.Environment
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
+import android.util.Base64
+import com.mastiwul.brosursales.R
+import com.mastiwul.brosursales.excel.ExcelBrochureManager
 import com.mastiwul.brosursales.model.ProductItem
 import com.mastiwul.brosursales.model.SalesProfile
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
 import java.io.File
-import java.io.FileOutputStream
-import java.text.NumberFormat
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-class BrochureExporter(private val context: Context) {
+data class DualPdfExportResult(
+    val frontPdfFile: File,
+    val backPdfFile: File,
+    val frontDisplayPath: String,
+    val backDisplayPath: String
+)
 
-    private val idrFormat = NumberFormat.getNumberInstance(Locale("id", "ID"))
-    private val dateFormatter = SimpleDateFormat("dd-MMM-yyyy", Locale("id", "ID"))
+data class ExportHistoryEntry(
+    val timestamp: String,
+    val salesName: String,
+    val fileType: String,
+    val frontName: String,
+    val frontPath: String,
+    val backName: String,
+    val backPath: String
+)
 
-    // Resolusi A4 Landscape 300 DPI untuk cetak HD 1 lembar penuh (3508 x 2480 px)
-    private val a4LandscapeWidthPx = 3508
-    private val a4LandscapeHeightPx = 2480
+class BrochureExporter(
+    private val context: Context,
+    private val excelManager: ExcelBrochureManager = ExcelBrochureManager(context)
+) {
 
-    // Ukuran halaman A4 Landscape dalam PDF points (11.69 x 8.27 inch @ 72 dpi)
-    private val a4PdfWidthPt = 842
-    private val a4PdfHeightPt = 595
+    private val historyFile = File(context.filesDir, "export_history_v1.json")
+    private val pdfCropper = PdfWhiteMarginCropper(context)
 
-    /**
-     * Menghasilkan file JPG HD (A4 300 DPI, 1 lembar penuh) dengan data harga/keterangan
-     * terkunci per kode, identitas sales, dan watermark kroscek Brosur On The Go.
-     */
-    fun exportToJpgA4Hd(
-        profile: SalesProfile,
-        products: List<ProductItem>,
-        outputFile: File
-    ): File {
-        val bitmap = Bitmap.createBitmap(
-            a4LandscapeWidthPx,
-            a4LandscapeHeightPx,
-            Bitmap.Config.ARGB_8888
-        )
-        val canvas = Canvas(bitmap)
-        drawOnePageBrochure(canvas, a4LandscapeWidthPx.toFloat(), a4LandscapeHeightPx.toFloat(), profile, products, scaleFactor = 3.5f)
-
-        FileOutputStream(outputFile).use { out ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 98, out)
-            out.flush()
-        }
-        bitmap.recycle()
-        return outputFile
-    }
-
-    /**
-     * Menghasilkan file PDF ukuran A4 (1 halaman penuh) siap cetak.
-     */
-    fun exportToPdfA4(
-        profile: SalesProfile,
-        products: List<ProductItem>,
-        outputFile: File
-    ): File {
-        val pdfDocument = PdfDocument()
-        val pageInfo = PdfDocument.PageInfo.Builder(a4PdfWidthPt, a4PdfHeightPt, 1).create()
-        val page = pdfDocument.startPage(pageInfo)
-
-        drawOnePageBrochure(
-            canvas = page.canvas,
-            width = a4PdfWidthPt.toFloat(),
-            height = a4PdfHeightPt.toFloat(),
-            profile = profile,
-            products = products,
-            scaleFactor = 0.84f
-        )
-
-        pdfDocument.finishPage(page)
-        FileOutputStream(outputFile).use { out ->
-            pdfDocument.writeTo(out)
-            out.flush()
-        }
-        pdfDocument.close()
-        return outputFile
-    }
-
-    /**
-     * Menggambar seluruh brosur menjadi 1 lembar penuh (kiri: ringkasan & pulsa/saldo/CS/sales;
-     * kanan: daftar paket data & harga terbaru per kode) + watermark kroscek halus.
-     */
-    private fun drawOnePageBrochure(
-        canvas: Canvas,
-        width: Float,
-        height: Float,
-        profile: SalesProfile,
-        products: List<ProductItem>,
-        scaleFactor: Float
-    ) {
-        val bgPaint = Paint().apply {
-            color = Color.WHITE
-            style = Paint.Style.FILL
-        }
-        canvas.drawRect(0f, 0f, width, height, bgPaint)
-
-        val margin = 24f * scaleFactor
-        val contentWidth = width - (margin * 2)
-        val contentHeight = height - (margin * 2)
-        val gap = 16f * scaleFactor
-        val leftWidth = contentWidth * 0.42f
-        val rightWidth = contentWidth - leftWidth - gap
-
-        // Header Utama Brosur
-        val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#1E3A5F")
-            style = Paint.Style.FILL
-        }
-        val headerHeight = 34f * scaleFactor
-        canvas.drawRect(margin, margin, width - margin, margin + headerHeight, headerPaint)
-
-        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = 14f * scaleFactor
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        }
-        canvas.drawText(
-            "BEPS RELOAD — BROSUR HARGA PROMO (1 LEMBAR A4)",
-            margin + (10f * scaleFactor),
-            margin + (22f * scaleFactor),
-            titlePaint
-        )
-
-        val salesContactPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#FDE047")
-            textSize = 10.5f * scaleFactor
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            textAlign = Paint.Align.RIGHT
-        }
-        canvas.drawText(
-            "Sales: ${profile.salesName} | Telp/WA: ${profile.salesPhone}",
-            width - margin - (10f * scaleFactor),
-            margin + (22f * scaleFactor),
-            salesContactPaint
-        )
-
-        val bodyTop = margin + headerHeight + (10f * scaleFactor)
-        val footerHeight = 16f * scaleFactor
-        val bodyBottom = height - margin - footerHeight
-
-        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#CBD5E1")
-            style = Paint.Style.STROKE
-            strokeWidth = 1f * scaleFactor
-        }
-        val catHeaderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#E2E8F0")
-            style = Paint.Style.FILL
-        }
-        val codePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#0F172A")
-            textSize = 7.4f * scaleFactor
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        }
-        val descPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#334155")
-            textSize = 7.2f * scaleFactor
-        }
-        val pricePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#1E3A5F")
-            textSize = 7.6f * scaleFactor
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            textAlign = Paint.Align.RIGHT
-        }
-        val catTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#1E3A5F")
-            textSize = 8f * scaleFactor
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        }
-
-        // Panel Kiri: Produk MODEL1 (Pulsa, E-Wallet, Tagihan, Telp)
-        val leftItems = products.filter { it.sheetTarget == "MODEL1" }
-        canvas.drawRect(margin, bodyTop, margin + leftWidth, bodyBottom, borderPaint)
-        drawProductColumns(
-            canvas = canvas,
-            left = margin + (4f * scaleFactor),
-            top = bodyTop + (4f * scaleFactor),
-            colWidth = leftWidth - (8f * scaleFactor),
-            maxHeight = bodyBottom - bodyTop - (8f * scaleFactor),
-            items = leftItems,
-            showDesc = false,
-            scaleFactor = scaleFactor,
-            catHeaderPaint = catHeaderPaint,
-            catTextPaint = catTextPaint,
-            codePaint = codePaint,
-            descPaint = descPaint,
-            pricePaint = pricePaint
-        )
-
-        // Panel Kanan: Produk DATA(ini yg update) (Paket Data & Keterangan)
-        val rightLeft = margin + leftWidth + gap
-        val rightItems = products.filter { it.sheetTarget != "MODEL1" }
-        canvas.drawRect(rightLeft, bodyTop, rightLeft + rightWidth, bodyBottom, borderPaint)
-        drawProductColumns(
-            canvas = canvas,
-            left = rightLeft + (4f * scaleFactor),
-            top = bodyTop + (4f * scaleFactor),
-            colWidth = rightWidth - (8f * scaleFactor),
-            maxHeight = bodyBottom - bodyTop - (8f * scaleFactor),
-            items = rightItems,
-            showDesc = true,
-            scaleFactor = scaleFactor,
-            catHeaderPaint = catHeaderPaint,
-            catTextPaint = catTextPaint,
-            codePaint = codePaint,
-            descPaint = descPaint,
-            pricePaint = pricePaint
-        )
-
-        // Watermark kroscek halus di bagian bawah (tidak mengganggu tampilan brosur)
-        if (profile.showWatermark) {
-            val wmText = profile.buildWatermarkText(dateFormatter.format(Date()))
-            val wmPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(135, 100, 116, 139) // Abu-abu halus semi-transparan
-                textSize = 7.2f * scaleFactor
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.ITALIC)
-                textAlign = Paint.Align.RIGHT
-            }
-            canvas.drawText(wmText, width - margin, height - (6f * scaleFactor), wmPaint)
+    fun getDownloadsDir(): File {
+        return File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "BrosurOnTheGo").apply {
+            if (!exists()) mkdirs()
         }
     }
 
-    private fun drawProductColumns(
-        canvas: Canvas,
-        left: Float,
-        top: Float,
-        colWidth: Float,
-        maxHeight: Float,
-        items: List<ProductItem>,
-        showDesc: Boolean,
-        scaleFactor: Float,
-        catHeaderPaint: Paint,
-        catTextPaint: Paint,
-        codePaint: Paint,
-        descPaint: Paint,
-        pricePaint: Paint
-    ) {
-        val rowH = 10.5f * scaleFactor
-        val subColGap = 8f * scaleFactor
-        val subColW = (colWidth - subColGap) / 2f
+    fun renderPdfPairBytes(products: List<ProductItem>, profile: SalesProfile): Pair<ByteArray, ByteArray> {
+        val endpointUrl = context.getString(R.string.gdrive_renderer_url).trim()
+        val token = context.getString(R.string.gdrive_renderer_token).trim()
 
-        var currSubCol = 0
-        var y = top
+        require(endpointUrl.startsWith("https://") && !endpointUrl.contains("GANTI_DENGAN")) {
+            "URL Google Drive / Apps Script belum diisi di strings.xml"
+        }
 
-        val grouped = items.groupBy { it.operator }
-        for ((operator, groupItems) in grouped) {
-            if (y + rowH * 2 > top + maxHeight) {
-                if (currSubCol == 0) {
-                    currSubCol = 1
-                    y = top
-                } else {
-                    break
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+        val safeName = profile.salesName.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        val tempXlsx = File(context.cacheDir, "render_temp_${stamp}.xlsx")
+        val rawAssetName = excelManager.findRawExcelAssetName()
+
+        excelManager.exportUpdatedExcelFromRaw(rawAssetName, tempXlsx, profile, products)
+        val base64Xlsx = Base64.encodeToString(tempXlsx.readBytes(), Base64.NO_WRAP)
+        tempXlsx.delete()
+
+        val payload = JSONObject().apply {
+            put("token", token)
+            put("xlsxBase64", base64Xlsx)
+            put("salesName", safeName)
+            put("salesPhone", profile.salesPhone)
+            put("filePrefix", "BROSUR_BEPS")
+            put("frontPaperSize", "A4")
+            put("backPaperSize", "A3")
+        }.toString()
+
+        val responseJson = postJson(endpointUrl, payload)
+        val json = JSONObject(responseJson)
+        if (!json.optBoolean("ok", false)) {
+            throw IllegalStateException(json.optString("error", "Gagal render di Google Drive"))
+        }
+
+        val rawFrontBytes = Base64.decode(json.getString("frontPdfBase64"), Base64.DEFAULT)
+        val rawBackBytes = Base64.decode(json.getString("backPdfBase64"), Base64.DEFAULT)
+
+        val frontBytes = pdfCropper.cropWhiteMargins(rawFrontBytes, marginPts = 12f)
+        val backBytes = pdfCropper.cropWhiteMargins(rawBackBytes, marginPts = 12f)
+        return frontBytes to backBytes
+    }
+
+    fun renderPdfBytesToBitmaps(pdfBytes: ByteArray, maxWidthPx: Int = 1080): List<Bitmap> {
+        val tempPdf = File(context.cacheDir, "preview_${System.nanoTime()}.pdf")
+        tempPdf.writeBytes(pdfBytes)
+        val outBitmaps = mutableListOf<Bitmap>()
+        try {
+            ParcelFileDescriptor.open(tempPdf, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    for (i in 0 until renderer.pageCount) {
+                        renderer.openPage(i).use { page ->
+                            val scale = (maxWidthPx.toFloat() / page.width.coerceAtLeast(1)).coerceIn(1.0f, 3.0f)
+                            val w = (page.width * scale).toInt().coerceAtLeast(1)
+                            val h = (page.height * scale).toInt().coerceAtLeast(1)
+                            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            outBitmaps.add(bmp)
+                        }
+                    }
                 }
             }
+        } finally {
+            tempPdf.delete()
+        }
+        return outBitmaps
+    }
 
-            val xStart = left + currSubCol * (subColW + subColGap)
-            canvas.drawRect(xStart, y, xStart + subColW, y + rowH, catHeaderPaint)
-            canvas.drawText(
-                operator.take(28),
-                xStart + (4f * scaleFactor),
-                y + (7.5f * scaleFactor),
-                catTextPaint
+    fun exportSeparatePdfViaDrive(products: List<ProductItem>, profile: SalesProfile): DualPdfExportResult {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+        val safeName = profile.salesName.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        val frontName = "1_DEPAN_MODEL1_${safeName}_${stamp}.pdf"
+        val backName = "2_BELAKANG_DATA_${safeName}_${stamp}.pdf"
+
+        val (frontBytes, backBytes) = renderPdfPairBytes(products, profile)
+
+        val (frontPdf, frontDisplay) = savePdfToDownload(frontName, frontBytes)
+        val (backPdf, backDisplay) = savePdfToDownload(backName, backBytes)
+
+        appendHistory(
+            ExportHistoryEntry(
+                timestamp = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date()),
+                salesName = profile.salesName,
+                fileType = "PDF",
+                frontName = frontName,
+                frontPath = frontDisplay,
+                backName = backName,
+                backPath = backDisplay
             )
-            y += rowH
+        )
 
-            for (item in groupItems) {
-                if (y + rowH > top + maxHeight) {
-                    if (currSubCol == 0) {
-                        currSubCol = 1
-                        y = top
-                        val nextX = left + currSubCol * (subColW + subColGap)
-                        canvas.drawRect(nextX, y, nextX + subColW, y + rowH, catHeaderPaint)
-                        canvas.drawText(
-                            "${operator.take(22)} (lanj.)",
-                            nextX + (4f * scaleFactor),
-                            y + (7.5f * scaleFactor),
-                            catTextPaint
-                        )
-                        y += rowH
-                    } else {
-                        return
-                    }
-                }
+        return DualPdfExportResult(
+            frontPdfFile = frontPdf,
+            backPdfFile = backPdf,
+            frontDisplayPath = frontDisplay,
+            backDisplayPath = backDisplay
+        )
+    }
 
-                val curX = left + currSubCol * (subColW + subColGap)
-                val baselineY = y + (7.5f * scaleFactor)
-
-                // Kode produk terkunci
-                canvas.drawText(item.code, curX + (3f * scaleFactor), baselineY, codePaint)
-
-                // Keterangan singkat (jika diaktifkan untuk panel paket data)
-                if (showDesc && item.description.isNotBlank()) {
-                    val maxDescChars = 24
-                    val shortDesc = if (item.description.length > maxDescChars) {
-                        item.description.take(maxDescChars) + "…"
-                    } else {
-                        item.description
-                    }
-                    canvas.drawText(shortDesc, curX + (48f * scaleFactor), baselineY, descPaint)
-                }
-
-                // Harga jual aktif
-                val priceText = idrFormat.format(item.price)
-                canvas.drawText(priceText, curX + subColW - (3f * scaleFactor), baselineY, pricePaint)
-
-                y += rowH
+    fun loadHistory(): List<ExportHistoryEntry> {
+        if (!historyFile.exists() || historyFile.length() == 0L) return emptyList()
+        return try {
+            val arr = JSONArray(historyFile.readText())
+            val out = ArrayList<ExportHistoryEntry>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                out.add(
+                    ExportHistoryEntry(
+                        timestamp = o.optString("timestamp", ""),
+                        salesName = o.optString("salesName", ""),
+                        fileType = o.optString("fileType", "PDF"),
+                        frontName = o.optString("frontName", ""),
+                        frontPath = o.optString("frontPath", ""),
+                        backName = o.optString("backName", ""),
+                        backPath = o.optString("backPath", "")
+                    )
+                )
             }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun appendHistory(entry: ExportHistoryEntry) {
+        try {
+            val current = loadHistory().toMutableList()
+            current.add(0, entry)
+            val trimmed = current.take(30)
+            val arr = JSONArray()
+            for (item in trimmed) {
+                arr.put(
+                    JSONObject().apply {
+                        put("timestamp", item.timestamp)
+                        put("salesName", item.salesName)
+                        put("fileType", item.fileType)
+                        put("frontName", item.frontName)
+                        put("frontPath", item.frontPath)
+                        put("backName", item.backName)
+                        put("backPath", item.backPath)
+                    }
+                )
+            }
+            historyFile.writeText(arr.toString())
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun savePdfToDownload(
+        displayName: String,
+        bytes: ByteArray
+    ): Pair<File, String> {
+        val outFile = File(getDownloadsDir(), displayName).apply { writeBytes(bytes) }
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/BrosurOnTheGo")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    resolver.openOutputStream(uri)?.use { out -> out.write(bytes) }
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        return outFile to "Download/BrosurOnTheGo/$displayName"
+    }
+
+    private fun postJson(targetUrl: String, jsonBody: String): String {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL(targetUrl)
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 30000
+                readTimeout = 60000
+                doOutput = true
+                instanceFollowRedirects = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            }
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(jsonBody)
+                writer.flush()
+            }
+            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+            BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+        } finally {
+            conn?.disconnect()
         }
     }
 }
