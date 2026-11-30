@@ -141,7 +141,7 @@ jobs:
           }
           EOF
 
-      - name: Step 2 - Prepare folders & write Excel & PDF Export classes
+      - name: Step 2 - Prepare folders & write Excel, AutoCrop & PDF Export classes
         run: |
           mkdir -p app/src/main/java/com/mastiwul/brosursales/auth
           mkdir -p app/src/main/java/com/mastiwul/brosursales/about
@@ -157,6 +157,7 @@ jobs:
           rm -f AboutActivity.kt BrochureModels.kt app/src/main/java/com/mastiwul/brosursales/model/BrochureModels.kt
 
           find app/src/main/java -type f -name "BrochureExporter.kt" ! -path "*/export/BrochureExporter.kt" -delete
+          find app/src/main/java -type f -name "PdfWhiteMarginCropper.kt" ! -path "*/export/PdfWhiteMarginCropper.kt" -delete
           find app/src/main/java -type f -name "ProductPriceAdapter.kt" ! -path "*/ui/ProductPriceAdapter.kt" -delete
 
           cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/excel/ExcelBrochureManager.kt
@@ -190,6 +191,7 @@ jobs:
                   const val WA_CENTER_SPACED = "085 7171 92021"
                   const val CS_NUMBER_DASH = "0858-1314-1516"
                   const val CS_NUMBER_PLAIN = "085813141516"
+                  const val APP_SOURCE_TAG = "[APP]"
 
                   private const val LOCK_WA_DASH = "__LOCK_WA_DASH__"
                   private const val LOCK_WA_PLAIN = "__LOCK_WA_PLAIN__"
@@ -463,12 +465,14 @@ jobs:
                           val sheet = workbook.getSheetAt(sIndex)
                           sheet.fitToPage = true
                           sheet.printSetup.fitWidth = 1
-                          sheet.printSetup.fitHeight = 1
+                          sheet.printSetup.fitHeight = 0
 
-                          var maxColUsed = 0
+                          if (profile.showWatermark) {
+                              sheet.footer.right = APP_SOURCE_TAG
+                          }
+
                           for (rIndex in 0..sheet.lastRowNum) {
                               val row = sheet.getRow(rIndex) ?: continue
-                              if (row.lastCellNum > maxColUsed) maxColUsed = row.lastCellNum.toInt()
                               for (cIndex in 0 until row.lastCellNum) {
                                   val cell = row.getCell(cIndex) ?: continue
                                   val text = getCellString(cell).trim()
@@ -486,6 +490,10 @@ jobs:
                                           updatedText = updatedText
                                               .replace("RAMLI", profile.salesName, ignoreCase = true)
                                               .replace("YONO", profile.salesName, ignoreCase = true)
+                                      }
+
+                                      if (profile.showWatermark && upper.contains("GUNAKAN APLIKASI AGAR LEBIH MUDAH TRANSAKSI")) {
+                                          updatedText = "$updatedText $APP_SOURCE_TAG"
                                       }
 
                                       val salesPhones = listOf("0889-9422-5695", "0838-0643-3501")
@@ -512,16 +520,6 @@ jobs:
                                   if (matchedProduct.isDescriptionEditable && matchedProduct.description.isNotBlank()) {
                                       updateDescCellNearCode(row, cIndex, matchedProduct.description)
                                   }
-                              }
-                          }
-
-                          if (profile.showWatermark) {
-                              val wmRowIndex = sheet.lastRowNum + 1
-                              val wmRow = sheet.createRow(wmRowIndex)
-                              val wmText = "WATERMARK KROSCEK • SALES: ${profile.salesName} (${profile.salesPhone}) • CS: $CS_NUMBER_DASH • WA: $WA_CENTER_DASH"
-                              wmRow.createCell(0).setCellValue(wmText)
-                              if (maxColUsed > 1) {
-                                  wmRow.createCell((maxColUsed - 1).coerceAtLeast(1)).setCellValue("KROSCEK ${profile.salesName}")
                               }
                           }
                       }
@@ -635,6 +633,136 @@ jobs:
           }
           EOF
 
+          cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/export/PdfWhiteMarginCropper.kt
+          package com.mastiwul.brosursales.export
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.Matrix
+          import android.graphics.Rect
+          import android.graphics.pdf.PdfDocument
+          import android.graphics.pdf.PdfRenderer
+          import android.os.ParcelFileDescriptor
+          import java.io.ByteArrayOutputStream
+          import java.io.File
+
+          class PdfWhiteMarginCropper(private val context: Context) {
+
+              fun cropWhiteMargins(rawPdfBytes: ByteArray, marginPts: Float = 10f): ByteArray {
+                  val tempIn = File(context.cacheDir, "raw_crop_${System.nanoTime()}.pdf")
+                  tempIn.writeBytes(rawPdfBytes)
+
+                  val outDoc = PdfDocument()
+                  try {
+                      ParcelFileDescriptor.open(tempIn, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                          PdfRenderer(pfd).use { renderer ->
+                              for (i in 0 until renderer.pageCount) {
+                                  renderer.openPage(i).use { page ->
+                                      val pageW = page.width
+                                      val pageH = page.height
+
+                                      val probeScale = 1.5f
+                                      val bmpW = (pageW * probeScale).toInt().coerceAtLeast(1)
+                                      val bmpH = (pageH * probeScale).toInt().coerceAtLeast(1)
+                                      val probeBmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888).apply {
+                                          eraseColor(Color.WHITE)
+                                      }
+                                      page.render(probeBmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+
+                                      val bounds = findDenseContentBounds(probeBmp)
+                                      probeBmp.recycle()
+
+                                      if (bounds != null) {
+                                          val leftPt = (bounds.left / probeScale - marginPts).coerceAtLeast(0f)
+                                          val topPt = (bounds.top / probeScale - marginPts).coerceAtLeast(0f)
+                                          val rightPt = (bounds.right / probeScale + marginPts).coerceAtMost(pageW.toFloat())
+                                          val bottomPt = (bounds.bottom / probeScale + marginPts).coerceAtMost(pageH.toFloat())
+
+                                          val newW = (rightPt - leftPt).toInt().coerceAtLeast(100)
+                                          val newH = (bottomPt - topPt).toInt().coerceAtLeast(100)
+
+                                          val hiScale = 3.0f
+                                          val hiBmp = Bitmap.createBitmap(
+                                              (newW * hiScale).toInt(),
+                                              (newH * hiScale).toInt(),
+                                              Bitmap.Config.ARGB_8888
+                                          ).apply {
+                                              eraseColor(Color.WHITE)
+                                          }
+                                          val matrix = Matrix().apply {
+                                              postTranslate(-leftPt, -topPt)
+                                              postScale(hiScale, hiScale)
+                                          }
+                                          page.render(hiBmp, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+
+                                          val pageInfo = PdfDocument.PageInfo.Builder(newW, newH, i + 1).create()
+                                          val outPage = outDoc.startPage(pageInfo)
+                                          outPage.canvas.drawBitmap(hiBmp, null, Rect(0, 0, newW, newH), null)
+                                          outDoc.finishPage(outPage)
+                                          hiBmp.recycle()
+                                      } else {
+                                          val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, i + 1).create()
+                                          val outPage = outDoc.startPage(pageInfo)
+                                          outDoc.finishPage(outPage)
+                                      }
+                                  }
+                              }
+                          }
+                      }
+
+                      val baos = ByteArrayOutputStream()
+                      outDoc.writeTo(baos)
+                      return baos.toByteArray()
+                  } finally {
+                      outDoc.close()
+                      tempIn.delete()
+                  }
+              }
+
+              private fun findDenseContentBounds(bmp: Bitmap): Rect? {
+                  val w = bmp.width
+                  val h = bmp.height
+                  val pixels = IntArray(w * h)
+                  bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+
+                  val rowInkCounts = IntArray(h)
+                  val colInkCounts = IntArray(w)
+
+                  for (y in 0 until h) {
+                      val rowOffset = y * w
+                      var rowCount = 0
+                      for (x in 0 until w) {
+                          val c = pixels[rowOffset + x]
+                          val r = (c shr 16) and 0xFF
+                          val g = (c shr 8) and 0xFF
+                          val b = c and 0xFF
+                          if (r < 235 || g < 235 || b < 235) {
+                              rowCount++
+                              colInkCounts[x]++
+                          }
+                      }
+                      rowInkCounts[y] = rowCount
+                  }
+
+                  val minInkPerLine = 4
+                  var top = 0
+                  while (top < h && rowInkCounts[top] < minInkPerLine) top++
+
+                  var bottom = h - 1
+                  while (bottom > top && rowInkCounts[bottom] < minInkPerLine) bottom--
+
+                  var left = 0
+                  while (left < w && colInkCounts[left] < minInkPerLine) left++
+
+                  var right = w - 1
+                  while (right > left && colInkCounts[right] < minInkPerLine) right--
+
+                  return if (right > left && bottom > top) Rect(left, top, right, bottom) else null
+              }
+          }
+          EOF
+
           cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/export/BrochureExporter.kt
           package com.mastiwul.brosursales.export
 
@@ -686,6 +814,7 @@ jobs:
           ) {
 
               private val historyFile = File(context.filesDir, "export_history_v1.json")
+              private val pdfCropper = PdfWhiteMarginCropper(context)
 
               fun getDownloadsDir(): File {
                   return File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "BrosurOnTheGo").apply {
@@ -726,8 +855,11 @@ jobs:
                       throw IllegalStateException(json.optString("error", "Gagal render di Google Drive"))
                   }
 
-                  val frontBytes = Base64.decode(json.getString("frontPdfBase64"), Base64.DEFAULT)
-                  val backBytes = Base64.decode(json.getString("backPdfBase64"), Base64.DEFAULT)
+                  val rawFrontBytes = Base64.decode(json.getString("frontPdfBase64"), Base64.DEFAULT)
+                  val rawBackBytes = Base64.decode(json.getString("backPdfBase64"), Base64.DEFAULT)
+
+                  val frontBytes = pdfCropper.cropWhiteMargins(rawFrontBytes, marginPts = 10f)
+                  val backBytes = pdfCropper.cropWhiteMargins(rawBackBytes, marginPts = 10f)
                   return frontBytes to backBytes
               }
 
@@ -1504,7 +1636,6 @@ jobs:
                       return
                   }
 
-                  var showingBack = false
                   val container = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       setPadding(24, 16, 24, 16)
@@ -1549,14 +1680,8 @@ jobs:
                       scroll.scrollTo(0, 0)
                   }
 
-                  btnFront.setOnClickListener {
-                      showingBack = false
-                      renderSection(frontBitmaps)
-                  }
-                  btnBack.setOnClickListener {
-                      showingBack = true
-                      renderSection(backBitmaps)
-                  }
+                  btnFront.setOnClickListener { renderSection(frontBitmaps) }
+                  btnBack.setOnClickListener { renderSection(backBitmaps) }
 
                   renderSection(frontBitmaps)
                   container.addView(tabRow)
@@ -1669,8 +1794,8 @@ jobs:
               }
 
               private fun updateDefaultSubtitle() {
-                  val wmTag = if (salesProfile.showWatermark) " • WM: ON" else ""
-                  binding.tvSubtitleInfo.text = "Sales: ${salesProfile.salesName} • $currentShownCount produk$wmTag"
+                  val tagStatus = if (salesProfile.showWatermark) " • TAG: [APP]" else ""
+                  binding.tvSubtitleInfo.text = "Sales: ${salesProfile.salesName} • $currentShownCount produk$tagStatus"
               }
 
               private fun runPdfExport() {
@@ -1842,7 +1967,7 @@ jobs:
                       setPadding(0, 12, 0, 4)
                   }
                   val cbWatermark = CheckBox(this).apply {
-                      text = "Tampilkan Watermark Kroscek pada Hasil Ekspor"
+                      text = "Sertakan Kode Penanda Aplikasi [APP] di Footer"
                       isChecked = salesProfile.showWatermark
                   }
                   layout.addView(etName)
@@ -2012,10 +2137,10 @@ jobs:
                   binding.tvOwner.text = "Developer / Owner: MasTiwul"
                   binding.tvVersion.text = "Versi: ${BuildConfig.VERSION_NAME} (Build #${BuildConfig.VERSION_CODE})"
                   binding.tvChangelog.text = """
-                      • Notifikasi selesai ekspor disederhanakan tanpa popup blokir layar
-                      • Preview menampilkan visual halaman PDF asli (MODEL1 A4 & DATA A3)
-                      • Watermark kroscek ditambahkan ke hasil ekspor saat opsi aktif
-                      • Simpan di Download/BrosurOnTheGo, CS & WA Center terkunci
+                      • Auto-crop kanvas putih PDF via PdfWhiteMarginCropper (margin 10pt)
+                      • Watermark baris bawah dihapus, diganti kode penanda [APP] di footer
+                      • Preview menampilkan visual PDF yang sudah di-crop sama persis dengan hasil unduhan
+                      • Simpan 1 lokasi di Download/BrosurOnTheGo, CS & WA Center terkunci
                   """.trimIndent()
               }
           }
