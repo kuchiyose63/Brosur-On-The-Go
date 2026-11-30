@@ -128,7 +128,7 @@ jobs:
           }
           EOF
 
-      - name: Fix package paths & sync AboutActivity
+      - name: Fix package paths & ensure ExcelBrochureManager
         run: |
           mkdir -p app/src/main/java/com/mastiwul/brosursales/auth
           mkdir -p app/src/main/java/com/mastiwul/brosursales/about
@@ -147,24 +147,321 @@ jobs:
             mv -f BrochureModels.kt app/src/main/java/com/mastiwul/brosursales/model/
           fi
 
-          # Cari ExcelBrochureManager.kt tanpa batas kedalaman folder, pindahkan ke excel/, dan perbaiki package
-          FOUND_EXCEL=$(find . -not -path '*/.*' -name "*ExcelBrochureManager*.kt" | head -n 1)
-          echo "Found ExcelBrochureManager at: $FOUND_EXCEL"
-          if [ -n "$FOUND_EXCEL" ]; then
-            TARGET_EXCEL="app/src/main/java/com/mastiwul/brosursales/excel/ExcelBrochureManager.kt"
-            if [ "$FOUND_EXCEL" != "./$TARGET_EXCEL" ] && [ "$FOUND_EXCEL" != "$TARGET_EXCEL" ]; then
-              mv -f "$FOUND_EXCEL" "$TARGET_EXCEL"
-            fi
-            sed -i 's/\r$//' "$TARGET_EXCEL"
-            if grep -q "^[[:space:]]*package[[:space:]]" "$TARGET_EXCEL"; then
-              sed -i 's/^[[:space:]]*package[[:space:]].*/package com.mastiwul.brosursales.excel/' "$TARGET_EXCEL"
+          # Cari ExcelBrochureManager.kt di Git; jika belum ada di commit, buat otomatis
+          TARGET_EXCEL="app/src/main/java/com/mastiwul/brosursales/excel/ExcelBrochureManager.kt"
+          if [ ! -f "$TARGET_EXCEL" ]; then
+            FOUND_EXCEL=$(find . -type f -iname "*ExcelBrochureManager*.kt" -not -path "./.git/*" -print -quit)
+            if [ -n "$FOUND_EXCEL" ]; then
+              cp "$FOUND_EXCEL" "$TARGET_EXCEL"
             else
-              sed -i '1i package com.mastiwul.brosursales.excel' "$TARGET_EXCEL"
+              echo "ExcelBrochureManager.kt belum ada di commit, membuat otomatis..."
+              cat << 'EOF' > "$TARGET_EXCEL"
+          package com.mastiwul.brosursales.excel
+
+          import android.content.Context
+          import android.net.Uri
+          import com.mastiwul.brosursales.model.ProductItem
+          import com.mastiwul.brosursales.model.SalesProfile
+          import org.apache.poi.ss.usermodel.Cell
+          import org.apache.poi.ss.usermodel.CellType
+          import org.apache.poi.ss.usermodel.DataFormatter
+          import org.apache.poi.ss.usermodel.Row
+          import org.apache.poi.xssf.usermodel.XSSFWorkbook
+          import java.io.File
+          import java.io.FileInputStream
+          import java.io.FileOutputStream
+
+          class ExcelBrochureManager(private val context: Context) {
+
+              private val formatter = DataFormatter()
+              private val productCodeRegex = Regex("^[A-Z]{1,6}[0-9]{1,5}[A-Z0-9]{0,4}$")
+
+              fun ensureLocalMasterFile(assetFileName: String): File {
+                  val localFile = File(context.filesDir, assetFileName)
+                  if (!localFile.exists() || localFile.length() == 0L) {
+                      context.assets.open(assetFileName).use { input ->
+                          FileOutputStream(localFile).use { output ->
+                              input.copyTo(output)
+                              output.flush()
+                          }
+                      }
+                  }
+                  return localFile
+              }
+
+              fun loadLockedProductsFromRawFile(excelFile: File): List<ProductItem> {
+                  val result = mutableListOf<ProductItem>()
+                  val seenCodes = mutableSetOf<String>()
+
+                  FileInputStream(excelFile).use { fis ->
+                      val workbook = XSSFWorkbook(fis)
+                      for (sIndex in 0 until workbook.numberOfSheets) {
+                          val sheet = workbook.getSheetAt(sIndex)
+                          val sheetName = sheet.sheetName.trim()
+                          val isDataSheet = !sheetName.equals("MODEL1", ignoreCase = true)
+
+                          var currentOperator = if (isDataSheet) "PAKET DATA" else "PULSA & PPOB"
+                          var currentCategory = sheetName
+
+                          for (rIndex in 0..sheet.lastRowNum) {
+                              val row = sheet.getRow(rIndex) ?: continue
+                              val rowTexts = extractRowTexts(row)
+                              if (rowTexts.isEmpty()) continue
+
+                              if (rowTexts.size == 1 && rowTexts[0].length in 3..45) {
+                                  val headerCandidate = rowTexts[0].uppercase()
+                                  if (!productCodeRegex.matches(headerCandidate) && headerCandidate.none { it.isDigit() }) {
+                                      currentOperator = headerCandidate
+                                      currentCategory = headerCandidate
+                                      continue
+                                  }
+                              }
+
+                              for (cIndex in 0 until row.lastCellNum) {
+                                  val cell = row.getCell(cIndex) ?: continue
+                                  val rawCode = getCellString(cell).trim().uppercase()
+                                  if (!productCodeRegex.matches(rawCode)) continue
+                                  if (seenCodes.contains(rawCode)) continue
+
+                                  val detectedPrice = findPriceNearCell(row, cIndex) ?: continue
+                                  val detectedDesc = findDescriptionNearCell(row, cIndex)
+
+                                  seenCodes.add(rawCode)
+                                  result.add(
+                                      ProductItem(
+                                          code = rawCode,
+                                          sheetTarget = if (isDataSheet) "DATA(ini yg update)" else "MODEL1",
+                                          category = currentCategory,
+                                          operator = currentOperator,
+                                          defaultPrice = detectedPrice,
+                                          price = detectedPrice,
+                                          description = detectedDesc,
+                                          isDescriptionEditable = isDataSheet
+                                      )
+                                  )
+                              }
+                          }
+                      }
+                      workbook.close()
+                  }
+
+                  return result
+              }
+
+              fun importPricesByCode(uri: Uri, currentProducts: List<ProductItem>): List<ProductItem> {
+                  val importedPrices = mutableMapOf<String, Long>()
+                  val importedDescs = mutableMapOf<String, String>()
+
+                  context.contentResolver.openInputStream(uri)?.use { input ->
+                      val workbook = XSSFWorkbook(input)
+                      for (sIndex in 0 until workbook.numberOfSheets) {
+                          val sheet = workbook.getSheetAt(sIndex)
+                          for (rIndex in 0..sheet.lastRowNum) {
+                              val row = sheet.getRow(rIndex) ?: continue
+                              for (cIndex in 0 until row.lastCellNum) {
+                                  val cell = row.getCell(cIndex) ?: continue
+                                  val code = getCellString(cell).trim().uppercase()
+                                  if (!productCodeRegex.matches(code)) continue
+
+                                  val price = findPriceNearCell(row, cIndex)
+                                  if (price != null && price > 0L) {
+                                      importedPrices[code] = price
+                                  }
+                                  val desc = findDescriptionNearCell(row, cIndex)
+                                  if (desc.isNotBlank()) {
+                                      importedDescs[code] = desc
+                                  }
+                              }
+                          }
+                      }
+                      workbook.close()
+                  }
+
+                  return currentProducts.map { item ->
+                      val newPrice = importedPrices[item.code] ?: item.price
+                      val newDesc = if (item.isDescriptionEditable) {
+                          importedDescs[item.code] ?: item.description
+                      } else {
+                          item.description
+                      }
+                      item.copy(price = newPrice, description = newDesc)
+                  }
+              }
+
+              fun exportUpdatedExcelFromRaw(
+                  rawAssetName: String,
+                  outputFile: File,
+                  profile: SalesProfile,
+                  products: List<ProductItem>
+              ): File {
+                  val productMap = products.associateBy { it.code.uppercase() }
+
+                  context.assets.open(rawAssetName).use { input ->
+                      val workbook = XSSFWorkbook(input)
+
+                      for (sIndex in 0 until workbook.numberOfSheets) {
+                          val sheet = workbook.getSheetAt(sIndex)
+                          for (rIndex in 0..sheet.lastRowNum) {
+                              val row = sheet.getRow(rIndex) ?: continue
+                              for (cIndex in 0 until row.lastCellNum) {
+                                  val cell = row.getCell(cIndex) ?: continue
+                                  val text = getCellString(cell).trim()
+                                  val upper = text.uppercase()
+
+                                  if (upper.contains("RAMLI")) {
+                                      cell.setCellValue(text.replace("RAMLI", profile.salesName, ignoreCase = true))
+                                  }
+                                  if (text.contains("0889-9422-5695")) {
+                                      cell.setCellValue(text.replace("0889-9422-5695", profile.salesPhone))
+                                  }
+
+                                  val matchedProduct = productMap[upper] ?: continue
+                                  updatePriceCellNearCode(row, cIndex, matchedProduct.price)
+                                  if (matchedProduct.isDescriptionEditable && matchedProduct.description.isNotBlank()) {
+                                      updateDescCellNearCode(row, cIndex, matchedProduct.description)
+                                  }
+                              }
+                          }
+                      }
+
+                      workbook.creationHelper.createFormulaEvaluator().evaluateAll()
+
+                      FileOutputStream(outputFile).use { out ->
+                          workbook.write(out)
+                          out.flush()
+                      }
+                      workbook.close()
+                  }
+
+                  return outputFile
+              }
+
+              private fun extractRowTexts(row: Row): List<String> {
+                  val list = mutableListOf<String>()
+                  for (i in 0 until row.lastCellNum) {
+                      val cell = row.getCell(i) ?: continue
+                      val value = getCellString(cell).trim()
+                      if (value.isNotEmpty()) list.add(value)
+                  }
+                  return list
+              }
+
+              private fun getCellString(cell: Cell): String {
+                  return try {
+                      when (cell.cellType) {
+                          CellType.FORMULA -> {
+                              when (cell.cachedFormulaResultType) {
+                                  CellType.NUMERIC -> cell.numericCellValue.toLong().toString()
+                                  CellType.STRING -> cell.stringCellValue
+                                  else -> formatter.formatCellValue(cell)
+                              }
+                          }
+                          else -> formatter.formatCellValue(cell)
+                      }
+                  } catch (_: Exception) {
+                      ""
+                  }
+              }
+
+              private fun findPriceNearCell(row: Row, codeColIndex: Int): Long? {
+                  for (offset in 1..4) {
+                      val targetCol = codeColIndex + offset
+                      if (targetCol >= row.lastCellNum) break
+                      val cell = row.getCell(targetCol) ?: continue
+                      val parsed = parseRupiahValue(cell)
+                      if (parsed != null && parsed >= 500L) {
+                          return parsed
+                      }
+                  }
+                  return null
+              }
+
+              private fun findDescriptionNearCell(row: Row, codeColIndex: Int): String {
+                  for (offset in 1..3) {
+                      val targetCol = codeColIndex + offset
+                      if (targetCol >= row.lastCellNum) break
+                      val cell = row.getCell(targetCol) ?: continue
+                      val text = getCellString(cell).trim()
+                      val numeric = parseRupiahValue(cell)
+                      if (text.isNotEmpty() && numeric == null && text.length >= 2) {
+                          return text
+                      }
+                  }
+                  return ""
+              }
+
+              private fun updatePriceCellNearCode(row: Row, codeColIndex: Int, newPrice: Long) {
+                  for (offset in 1..4) {
+                      val targetCol = codeColIndex + offset
+                      if (targetCol >= row.lastCellNum) break
+                      val cell = row.getCell(targetCol) ?: continue
+                      val existing = parseRupiahValue(cell)
+                      if (existing != null && existing >= 500L) {
+                          cell.setCellValue(newPrice.toDouble())
+                          return
+                      }
+                  }
+              }
+
+              private fun updateDescCellNearCode(row: Row, codeColIndex: Int, newDesc: String) {
+                  for (offset in 1..3) {
+                      val targetCol = codeColIndex + offset
+                      if (targetCol >= row.lastCellNum) break
+                      val cell = row.getCell(targetCol) ?: continue
+                      val text = getCellString(cell).trim()
+                      val numeric = parseRupiahValue(cell)
+                      if (text.isNotEmpty() && numeric == null) {
+                          cell.setCellValue(newDesc)
+                          return
+                      }
+                  }
+              }
+
+              private fun parseRupiahValue(cell: Cell): Long? {
+                  return try {
+                      when (cell.cellType) {
+                          CellType.NUMERIC -> cell.numericCellValue.toLong()
+                          CellType.FORMULA -> {
+                              if (cell.cachedFormulaResultType == CellType.NUMERIC) {
+                                  cell.numericCellValue.toLong()
+                              } else {
+                                  cleanDigitsToLong(getCellString(cell))
+                              }
+                          }
+                          else -> cleanDigitsToLong(getCellString(cell))
+                      }
+                  } catch (_: Exception) {
+                      null
+                  }
+              }
+
+              private fun cleanDigitsToLong(raw: String): Long? {
+                  val cleaned = raw.replace("Rp", "", ignoreCase = true)
+                      .replace(".", "")
+                      .replace(",", "")
+                      .trim()
+                  return if (cleaned.isNotEmpty() && cleaned.all { it.isDigit() }) {
+                      cleaned.toLongOrNull()
+                  } else {
+                      null
+                  }
+              }
+          }
+          EOF
             fi
-            head -n 5 "$TARGET_EXCEL"
           fi
 
-          # Sinkronkan activity_about.xml dan AboutActivity.kt agar ID view cocok
+          sed -i 's/\r$//' "$TARGET_EXCEL"
+          if grep -q "^[[:space:]]*package[[:space:]]" "$TARGET_EXCEL"; then
+            sed -i 's/^[[:space:]]*package[[:space:]].*/package com.mastiwul.brosursales.excel/' "$TARGET_EXCEL"
+          else
+            sed -i '1i package com.mastiwul.brosursales.excel' "$TARGET_EXCEL"
+          fi
+
+          echo "ExcelBrochureManager siap dikompilasi:"
+          head -n 5 "$TARGET_EXCEL"
+
+          # Sinkronkan activity_about.xml dan AboutActivity.kt
           cat << 'EOF' > app/src/main/res/layout/activity_about.xml
           <?xml version="1.0" encoding="utf-8"?>
           <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
