@@ -463,10 +463,12 @@ jobs:
                           val sheet = workbook.getSheetAt(sIndex)
                           sheet.fitToPage = true
                           sheet.printSetup.fitWidth = 1
-                          sheet.printSetup.fitHeight = 0
+                          sheet.printSetup.fitHeight = 1
 
+                          var maxColUsed = 0
                           for (rIndex in 0..sheet.lastRowNum) {
                               val row = sheet.getRow(rIndex) ?: continue
+                              if (row.lastCellNum > maxColUsed) maxColUsed = row.lastCellNum.toInt()
                               for (cIndex in 0 until row.lastCellNum) {
                                   val cell = row.getCell(cIndex) ?: continue
                                   val text = getCellString(cell).trim()
@@ -510,6 +512,16 @@ jobs:
                                   if (matchedProduct.isDescriptionEditable && matchedProduct.description.isNotBlank()) {
                                       updateDescCellNearCode(row, cIndex, matchedProduct.description)
                                   }
+                              }
+                          }
+
+                          if (profile.showWatermark) {
+                              val wmRowIndex = sheet.lastRowNum + 1
+                              val wmRow = sheet.createRow(wmRowIndex)
+                              val wmText = "WATERMARK KROSCEK • SALES: ${profile.salesName} (${profile.salesPhone}) • CS: $CS_NUMBER_DASH • WA: $WA_CENTER_DASH"
+                              wmRow.createCell(0).setCellValue(wmText)
+                              if (maxColUsed > 1) {
+                                  wmRow.createCell((maxColUsed - 1).coerceAtLeast(1)).setCellValue("KROSCEK ${profile.salesName}")
                               }
                           }
                       }
@@ -628,8 +640,11 @@ jobs:
 
           import android.content.ContentValues
           import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.pdf.PdfRenderer
           import android.os.Build
           import android.os.Environment
+          import android.os.ParcelFileDescriptor
           import android.provider.MediaStore
           import android.util.Base64
           import com.mastiwul.brosursales.R
@@ -678,7 +693,7 @@ jobs:
                   }
               }
 
-              fun exportSeparatePdfViaDrive(products: List<ProductItem>, profile: SalesProfile): DualPdfExportResult {
+              fun renderPdfPairBytes(products: List<ProductItem>, profile: SalesProfile): Pair<ByteArray, ByteArray> {
                   val endpointUrl = context.getString(R.string.gdrive_renderer_url).trim()
                   val token = context.getString(R.string.gdrive_renderer_token).trim()
 
@@ -711,11 +726,43 @@ jobs:
                       throw IllegalStateException(json.optString("error", "Gagal render di Google Drive"))
                   }
 
-                  val frontName = json.optString("frontFileName", "1_DEPAN_MODEL1_${safeName}_${stamp}.pdf")
-                  val backName = json.optString("backFileName", "2_BELAKANG_DATA_${safeName}_${stamp}.pdf")
-
                   val frontBytes = Base64.decode(json.getString("frontPdfBase64"), Base64.DEFAULT)
                   val backBytes = Base64.decode(json.getString("backPdfBase64"), Base64.DEFAULT)
+                  return frontBytes to backBytes
+              }
+
+              fun renderPdfBytesToBitmaps(pdfBytes: ByteArray, maxWidthPx: Int = 1080): List<Bitmap> {
+                  val tempPdf = File(context.cacheDir, "preview_${System.nanoTime()}.pdf")
+                  tempPdf.writeBytes(pdfBytes)
+                  val outBitmaps = mutableListOf<Bitmap>()
+                  try {
+                      ParcelFileDescriptor.open(tempPdf, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                          PdfRenderer(pfd).use { renderer ->
+                              for (i in 0 until renderer.pageCount) {
+                                  renderer.openPage(i).use { page ->
+                                      val scale = (maxWidthPx.toFloat() / page.width.coerceAtLeast(1)).coerceIn(1.0f, 3.0f)
+                                      val w = (page.width * scale).toInt().coerceAtLeast(1)
+                                      val h = (page.height * scale).toInt().coerceAtLeast(1)
+                                      val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                                      page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                      outBitmaps.add(bmp)
+                                  }
+                              }
+                          }
+                      }
+                  } finally {
+                      tempPdf.delete()
+                  }
+                  return outBitmaps
+              }
+
+              fun exportSeparatePdfViaDrive(products: List<ProductItem>, profile: SalesProfile): DualPdfExportResult {
+                  val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+                  val safeName = profile.salesName.replace(Regex("[^A-Za-z0-9_-]"), "_")
+                  val frontName = "1_DEPAN_MODEL1_${safeName}_${stamp}.pdf"
+                  val backName = "2_BELAKANG_DATA_${safeName}_${stamp}.pdf"
+
+                  val (frontBytes, backBytes) = renderPdfPairBytes(products, profile)
 
                   val (frontPdf, frontDisplay) = savePdfToDownload(frontName, frontBytes)
                   val (backPdf, backDisplay) = savePdfToDownload(backName, backBytes)
@@ -1241,6 +1288,7 @@ jobs:
 
           import android.app.AlertDialog
           import android.content.Intent
+          import android.graphics.Bitmap
           import android.net.Uri
           import android.os.Bundle
           import android.text.Editable
@@ -1249,8 +1297,10 @@ jobs:
           import android.view.View
           import android.widget.AdapterView
           import android.widget.ArrayAdapter
+          import android.widget.Button
           import android.widget.CheckBox
           import android.widget.EditText
+          import android.widget.ImageView
           import android.widget.LinearLayout
           import android.widget.ScrollView
           import android.widget.TextView
@@ -1265,14 +1315,11 @@ jobs:
           import com.mastiwul.brosursales.databinding.ActivityMainBinding
           import com.mastiwul.brosursales.excel.ExcelBrochureManager
           import com.mastiwul.brosursales.export.BrochureExporter
-          import com.mastiwul.brosursales.export.DualPdfExportResult
           import com.mastiwul.brosursales.export.ExportHistoryEntry
           import com.mastiwul.brosursales.model.ProductItem
           import com.mastiwul.brosursales.model.SalesProfile
           import com.mastiwul.brosursales.ui.ProductPriceAdapter
           import java.io.File
-          import java.text.NumberFormat
-          import java.util.Locale
           import java.util.concurrent.Executors
 
           class MainActivity : AppCompatActivity() {
@@ -1285,12 +1332,12 @@ jobs:
               private val executor = Executors.newSingleThreadExecutor()
               private var allProducts: MutableList<ProductItem> = mutableListOf()
               private var salesProfile: SalesProfile = SalesProfile()
-              private val rupiahFormatter = NumberFormat.getNumberInstance(Locale("id", "ID"))
 
               private var selectedSheetIndex = 0
               private var selectedSubHeading = "SEMUA"
               private var searchQuery = ""
               private var subHeadingValues: List<String> = listOf("SEMUA")
+              private var currentShownCount = 0
 
               private val importExcelLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
                   if (uri != null) {
@@ -1303,12 +1350,12 @@ jobs:
                                   setBusy(false)
                                   refreshSubHeadingSpinner()
                                   applyFilters()
-                                  Toast.makeText(this, "Harga Excel berhasil diimpor!", Toast.LENGTH_SHORT).show()
+                                  Toast.makeText(this, "Harga Excel berhasil diimpor", Toast.LENGTH_SHORT).show()
                               }
                           } catch (e: Exception) {
                               runOnUiThread {
                                   setBusy(false)
-                                  Toast.makeText(this, "Gagal impor Excel: ${e.message}", Toast.LENGTH_LONG).show()
+                                  Toast.makeText(this, "Gagal impor Excel: ${e.message}", Toast.LENGTH_SHORT).show()
                               }
                           }
                       }
@@ -1417,59 +1464,117 @@ jobs:
                       executor.execute {
                           excelManager.saveProductsCache(snapshot)
                           runOnUiThread {
-                              Toast.makeText(this, "Perubahan harga tersimpan!", Toast.LENGTH_SHORT).show()
+                              Toast.makeText(this, "Perubahan harga tersimpan", Toast.LENGTH_SHORT).show()
                           }
                       }
                   }
 
-                  binding.btnPreview.setOnClickListener { showPreExportPreviewDialog() }
+                  binding.btnPreview.setOnClickListener { showVisualPdfPreviewDialog() }
                   binding.btnExportPdf.setOnClickListener { runPdfExport() }
               }
 
-              private fun showPreExportPreviewDialog() {
-                  val changedItems = allProducts.filter {
-                      it.price != it.defaultPrice || (it.isDescriptionEditable && it.description.isNotBlank())
+              private fun showVisualPdfPreviewDialog() {
+                  val snapshot = allProducts.toList()
+                  val profileSnapshot = salesProfile
+                  setBusy(true, "Menyiapkan preview PDF...")
+
+                  executor.execute {
+                      try {
+                          val (frontPdfBytes, backPdfBytes) = exporter.renderPdfPairBytes(snapshot, profileSnapshot)
+                          val frontBitmaps = exporter.renderPdfBytesToBitmaps(frontPdfBytes, maxWidthPx = 900)
+                          val backBitmaps = exporter.renderPdfBytesToBitmaps(backPdfBytes, maxWidthPx = 900)
+
+                          runOnUiThread {
+                              setBusy(false)
+                              displayRenderedPagesDialog(frontBitmaps, backBitmaps)
+                          }
+                      } catch (e: Exception) {
+                          runOnUiThread {
+                              setBusy(false)
+                              Toast.makeText(this, "Gagal memuat preview: ${e.message}", Toast.LENGTH_SHORT).show()
+                          }
+                      }
                   }
-                  val scroll = ScrollView(this)
+              }
+
+              private fun displayRenderedPagesDialog(frontBitmaps: List<Bitmap>, backBitmaps: List<Bitmap>) {
+                  val allBitmaps = frontBitmaps + backBitmaps
+                  if (allBitmaps.isEmpty()) {
+                      Toast.makeText(this, "Halaman preview kosong", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+
+                  var showingBack = false
                   val container = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setPadding(40, 24, 40, 16)
+                      setPadding(24, 16, 24, 16)
                   }
 
-                  val tvSummary = TextView(this).apply {
-                      val previewLines = changedItems.take(25).joinToString("\n") { p ->
-                          val rp = rupiahFormatter.format(p.price)
-                          val descPart = if (p.isDescriptionEditable && p.description.isNotBlank()) " • ${p.description}" else ""
-                          "• ${p.code}: Rp$rp$descPart"
-                      }.ifEmpty { "• Belum ada perubahan harga/keterangan (menggunakan nilai master)" }
-
-                      val extraCount = if (changedItems.size > 25) "\n...dan ${changedItems.size - 25} item lainnya" else ""
-
-                      text = """
-                          KROSCEK SEBELUM EXPORT PDF
-                          --------------------------
-                          Sales      : ${salesProfile.salesName}
-                          No. Sales  : ${salesProfile.salesPhone}
-                          CS Lock    : ${ExcelBrochureManager.CS_NUMBER_DASH}
-                          WA Center  : ${ExcelBrochureManager.WA_CENTER_DASH}
-                          Kertas     : MODEL1 = A4 • DATA = A3
-                          Lokasi     : Download/BrosurOnTheGo
-                          Total Item : ${allProducts.size} produk (${changedItems.size} diubah)
-
-                          DAFTAR PERUBAHAN:
-                          $previewLines$extraCount
-                      """.trimIndent()
-                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                  val tabRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
                   }
-                  container.addView(tvSummary)
-                  scroll.addView(container)
+                  val btnFront = Button(this).apply {
+                      text = "Depan (MODEL1 - A4)"
+                      textSize = 11f
+                  }
+                  val btnBack = Button(this).apply {
+                      text = "Belakang (DATA - A3)"
+                      textSize = 11f
+                  }
+                  tabRow.addView(btnFront)
+                  tabRow.addView(btnBack)
 
-                  AlertDialog.Builder(this)
-                      .setTitle("Preview Brosur (Kroscek)")
-                      .setView(scroll)
+                  val scroll = ScrollView(this).apply {
+                      layoutParams = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT,
+                          950
+                      )
+                  }
+                  val pagesContainer = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                  }
+                  scroll.addView(pagesContainer)
+
+                  fun renderSection(bitmaps: List<Bitmap>) {
+                      pagesContainer.removeAllViews()
+                      for (bmp in bitmaps) {
+                          val iv = ImageView(this).apply {
+                              adjustViewBounds = true
+                              scaleType = ImageView.ScaleType.FIT_CENTER
+                              setImageBitmap(bmp)
+                              setPadding(0, 6, 0, 12)
+                          }
+                          pagesContainer.addView(iv)
+                      }
+                      scroll.scrollTo(0, 0)
+                  }
+
+                  btnFront.setOnClickListener {
+                      showingBack = false
+                      renderSection(frontBitmaps)
+                  }
+                  btnBack.setOnClickListener {
+                      showingBack = true
+                      renderSection(backBitmaps)
+                  }
+
+                  renderSection(frontBitmaps)
+                  container.addView(tabRow)
+                  container.addView(scroll)
+
+                  val dialog = AlertDialog.Builder(this)
+                      .setTitle("Preview Hasil PDF")
+                      .setView(container)
                       .setPositiveButton("Export PDF") { _, _ -> runPdfExport() }
-                      .setNegativeButton("Edit Lagi", null)
-                      .show()
+                      .setNegativeButton("Tutup", null)
+                      .create()
+
+                  dialog.setOnDismissListener {
+                      for (b in allBitmaps) {
+                          if (!b.isRecycled) b.recycle()
+                      }
+                  }
+                  dialog.show()
               }
 
               private fun loadProductsAsync(forceReset: Boolean) {
@@ -1558,14 +1663,20 @@ jobs:
                               it.category.contains(searchQuery, ignoreCase = true)
                       }
                   }
+                  currentShownCount = list.size
                   adapter.submitList(list.toMutableList())
-                  binding.tvSubtitleInfo.text = "Sales: ${salesProfile.salesName} • Menampilkan ${list.size} produk"
+                  updateDefaultSubtitle()
+              }
+
+              private fun updateDefaultSubtitle() {
+                  val wmTag = if (salesProfile.showWatermark) " • WM: ON" else ""
+                  binding.tvSubtitleInfo.text = "Sales: ${salesProfile.salesName} • $currentShownCount produk$wmTag"
               }
 
               private fun runPdfExport() {
                   val snapshot = allProducts.toList()
                   val profileSnapshot = salesProfile
-                  setBusy(true, "Render 2 PDF (A4 & A3) via Google Drive...")
+                  setBusy(true, "Mengekspor PDF (A4 & A3)...")
 
                   executor.execute {
                       try {
@@ -1573,41 +1684,25 @@ jobs:
                           val res = exporter.exportSeparatePdfViaDrive(snapshot, profileSnapshot)
                           runOnUiThread {
                               setBusy(false)
-                              showSavedSummaryDialog(res)
+                              Toast.makeText(
+                                  this,
+                                  "PDF tersimpan di Download/BrosurOnTheGo (${res.frontPdfFile.name}, ${res.backPdfFile.name})",
+                                  Toast.LENGTH_SHORT
+                              ).show()
                           }
                       } catch (e: Exception) {
                           runOnUiThread {
                               setBusy(false)
-                              Toast.makeText(this, "Gagal ekspor PDF: ${e.message}", Toast.LENGTH_LONG).show()
+                              Toast.makeText(this, "Gagal ekspor PDF: ${e.message}", Toast.LENGTH_SHORT).show()
                           }
                       }
                   }
               }
 
-              private fun showSavedSummaryDialog(res: DualPdfExportResult) {
-                  val msg = """
-                      Berhasil disimpan ke Download/BrosurOnTheGo:
-
-                      1. ${res.frontPdfFile.name} (A4)
-                         ${res.frontDisplayPath}
-
-                      2. ${res.backPdfFile.name} (A3)
-                         ${res.backDisplayPath}
-
-                      Buka file kapan saja melalui menu Histori.
-                  """.trimIndent()
-
-                  AlertDialog.Builder(this)
-                      .setTitle("Ekspor PDF Selesai")
-                      .setMessage(msg)
-                      .setPositiveButton("OK", null)
-                      .show()
-              }
-
               private fun showHistoryDialog() {
                   val history = exporter.loadHistory()
                   if (history.isEmpty()) {
-                      Toast.makeText(this, "Belum ada histori ekspor tersimpan.", Toast.LENGTH_SHORT).show()
+                      Toast.makeText(this, "Belum ada histori ekspor tersimpan", Toast.LENGTH_SHORT).show()
                       return
                   }
 
@@ -1642,7 +1737,7 @@ jobs:
                       val f2 = resolveHistoryFile(entry.backName)
 
                       val tvFront = TextView(this).apply {
-                          text = "▶ Depan (A4): ${entry.frontName} (${entry.frontPath})"
+                          text = "▶ Depan (A4): ${entry.frontName}"
                           setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                           setTextColor(0xFF1D4ED8.toInt())
                           setPadding(0, 10, 0, 6)
@@ -1656,7 +1751,7 @@ jobs:
                       }
 
                       val tvBack = TextView(this).apply {
-                          text = "▶ Belakang (A3): ${entry.backName} (${entry.backPath})"
+                          text = "▶ Belakang (A3): ${entry.backName}"
                           setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                           setTextColor(0xFFB91C1C.toInt())
                           setPadding(0, 6, 0, 2)
@@ -1717,12 +1812,12 @@ jobs:
                           excelManager.exportUpdatedExcelFromRaw(assetName, outFile, profileSnapshot, snapshot)
                           runOnUiThread {
                               setBusy(false)
-                              Toast.makeText(this, "Tersimpan: Download/BrosurOnTheGo/${outFile.name}", Toast.LENGTH_LONG).show()
+                              Toast.makeText(this, "Tersimpan: Download/BrosurOnTheGo/${outFile.name}", Toast.LENGTH_SHORT).show()
                           }
                       } catch (e: Exception) {
                           runOnUiThread {
                               setBusy(false)
-                              Toast.makeText(this, "Gagal ekspor Excel: ${e.message}", Toast.LENGTH_LONG).show()
+                              Toast.makeText(this, "Gagal ekspor Excel: ${e.message}", Toast.LENGTH_SHORT).show()
                           }
                       }
                   }
@@ -1747,7 +1842,7 @@ jobs:
                       setPadding(0, 12, 0, 4)
                   }
                   val cbWatermark = CheckBox(this).apply {
-                      text = "Tampilkan Watermark Kroscek di Bawah"
+                      text = "Tampilkan Watermark Kroscek pada Hasil Ekspor"
                       isChecked = salesProfile.showWatermark
                   }
                   layout.addView(etName)
@@ -1765,7 +1860,7 @@ jobs:
                               showWatermark = cbWatermark.isChecked
                           )
                           excelManager.saveSalesProfile(salesProfile)
-                          applyFilters()
+                          updateDefaultSubtitle()
                       }
                       .setNegativeButton("Batal", null)
                       .show()
@@ -1800,6 +1895,8 @@ jobs:
                   binding.btnSaveChanges.isEnabled = !busy
                   if (busy && statusText.isNotEmpty()) {
                       binding.tvSubtitleInfo.text = statusText
+                  } else if (!busy) {
+                      updateDefaultSubtitle()
                   }
               }
           }
@@ -1915,10 +2012,10 @@ jobs:
                   binding.tvOwner.text = "Developer / Owner: MasTiwul"
                   binding.tvVersion.text = "Versi: ${BuildConfig.VERSION_NAME} (Build #${BuildConfig.VERSION_CODE})"
                   binding.tvChangelog.text = """
-                      • Ekspor JPG dihilangkan, fokus 2 PDF (MODEL1 = A4, DATA = A3)
-                      • Simpan 1 lokasi saja di Download/BrosurOnTheGo tanpa auto-open
-                      • Margin PDF dirapikan (0.05 inci) agar tepi tidak terlalu lebar
-                      • CS (0858-1314-1516) & WA Center (0857-1719-2021) dikunci tetap
+                      • Notifikasi selesai ekspor disederhanakan tanpa popup blokir layar
+                      • Preview menampilkan visual halaman PDF asli (MODEL1 A4 & DATA A3)
+                      • Watermark kroscek ditambahkan ke hasil ekspor saat opsi aktif
+                      • Simpan di Download/BrosurOnTheGo, CS & WA Center terkunci
                   """.trimIndent()
               }
           }
