@@ -13,7 +13,7 @@ import java.io.File
 
 class PdfWhiteMarginCropper(private val context: Context) {
 
-    fun cropWhiteMargins(rawPdfBytes: ByteArray, marginPts: Float = 12f): ByteArray {
+    fun cropWhiteMargins(rawPdfBytes: ByteArray, marginPts: Float = 10f): ByteArray {
         val tempIn = File(context.cacheDir, "raw_crop_${System.nanoTime()}.pdf")
         tempIn.writeBytes(rawPdfBytes)
 
@@ -34,7 +34,7 @@ class PdfWhiteMarginCropper(private val context: Context) {
                             }
                             page.render(probeBmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
 
-                            val bounds = findContentBounds(probeBmp)
+                            val bounds = findDenseContentBounds(probeBmp)
                             probeBmp.recycle()
 
                             if (bounds != null) {
@@ -84,33 +84,50 @@ class PdfWhiteMarginCropper(private val context: Context) {
         }
     }
 
-    private fun findContentBounds(bmp: Bitmap): Rect? {
+    private fun findDenseContentBounds(bmp: Bitmap): Rect? {
         val w = bmp.width
         val h = bmp.height
         val pixels = IntArray(w * h)
         bmp.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        var minX = w
-        var minY = h
-        var maxX = -1
-        var maxY = -1
+        val rowInkCounts = IntArray(h)
+        val colInkCounts = IntArray(w)
 
         for (y in 0 until h) {
             val rowOffset = y * w
+            var rowCount = 0
             for (x in 0 until w) {
                 val c = pixels[rowOffset + x]
                 val r = (c shr 16) and 0xFF
                 val g = (c shr 8) and 0xFF
                 val b = c and 0xFF
-                if (r < 248 || g < 248 || b < 248) {
-                    if (x < minX) minX = x
-                    if (x > maxX) maxX = x
-                    if (y < minY) minY = y
-                    if (y > maxY) maxY = y
+                // Piksel dihitung tinta jika cukup gelap/berwarna dibanding putih bersih
+                if (r < 235 || g < 235 || b < 235) {
+                    rowCount++
+                    colInkCounts[x]++
                 }
             }
+            rowInkCounts[y] = rowCount
         }
 
-        return if (maxX >= minX && maxY >= minY) Rect(minX, minY, maxX, maxY) else null
+        // Minimal 4 piksel tinta pada baris/kolom agar artefak/titik nyasar tidak ikut tertangkap
+        val minInkPerLine = 4
+        var top = 0
+        while (top < h && rowInkCounts[top] < minInkPerLine) top++
+
+        var bottom = h - 1
+        while (bottom > top && rowInkCounts[bottom] < minInkPerLine) bottom--
+
+        var left = 0
+        while (left < w && colInkCounts[left] < minInkPerLine) left++
+
+        var right = w - 1
+        while (right > left && colInkCounts[right] < minInkPerLine) right--
+
+        return if (right > left && bottom > top) {
+            Rect(left, top, right, bottom)
+        } else {
+            null
+        }
     }
 }
