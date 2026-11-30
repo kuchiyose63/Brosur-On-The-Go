@@ -1692,12 +1692,13 @@ jobs:
           EOF
 
           MANIFEST="app/src/main/AndroidManifest.xml"
-          if [ -f "$MANIFEST" ] && ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
-            sed -i 's|<manifest |<manifest xmlns:android="http://schemas.android.com/apk/res/android" |' "$MANIFEST"
-            sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET" />\n\n    <application|' "$MANIFEST"
-          fi
-          if [ -f "$MANIFEST" ] && ! grep -q "FileProvider" "$MANIFEST"; then
-            sed -i 's|</application>|        <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.fileprovider" android:exported="false" android:grantUriPermissions="true"><meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" /></provider>\n    </application>|' "$MANIFEST"
+          if [ -f "$MANIFEST" ]; then
+            if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
+              sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET" />\n\n    <application|' "$MANIFEST"
+            fi
+            if ! grep -q "FileProvider" "$MANIFEST"; then
+              sed -i 's|</application>|        <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.fileprovider" android:exported="false" android:grantUriPermissions="true"><meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" /></provider>\n    </application>|' "$MANIFEST"
+            fi
           fi
 
       - name: Ensure gradlew wrapper exists
