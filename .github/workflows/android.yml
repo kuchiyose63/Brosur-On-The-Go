@@ -58,12 +58,22 @@ jobs:
           android.suppressUnsupportedCompileSdk=35
           EOF
 
-          mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/res/values app/src/main/res/xml
           cat << 'EOF' > app/src/main/res/values/strings.xml
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <string name="app_name">Brosur On The Go</string>
           </resources>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/xml/file_paths.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths>
+              <external-files-path name="pictures" path="Pictures/" />
+              <external-files-path name="documents" path="Documents/" />
+              <files-path name="internal_files" path="." />
+              <cache-path name="cache_files" path="." />
+          </paths>
           EOF
 
           mkdir -p app
@@ -128,23 +138,26 @@ jobs:
           }
           EOF
 
-      - name: Update ExcelBrochureManager & 2-Page A4 Portrait BrochureExporter
+      - name: Apply fast async engine, sub-heading filter & 2-file separate export
         run: |
           mkdir -p app/src/main/java/com/mastiwul/brosursales/auth
           mkdir -p app/src/main/java/com/mastiwul/brosursales/about
           mkdir -p app/src/main/java/com/mastiwul/brosursales/model
           mkdir -p app/src/main/java/com/mastiwul/brosursales/excel
+          mkdir -p app/src/main/java/com/mastiwul/brosursales/export
+          mkdir -p app/src/main/java/com/mastiwul/brosursales/ui
           mkdir -p app/src/main/res/layout
 
           [ -f LoginActivity.kt ] && mv -f LoginActivity.kt app/src/main/java/com/mastiwul/brosursales/auth/
           [ -f SessionManager.kt ] && mv -f SessionManager.kt app/src/main/java/com/mastiwul/brosursales/auth/
           [ -d res ] && cp -rn res/* app/src/main/res/
+          rm -f AboutActivity.kt BrochureModels.kt app/src/main/java/com/mastiwul/brosursales/model/BrochureModels.kt
 
-          if [ -f app/src/main/java/com/mastiwul/brosursales/model/ProductItem.kt ]; then
-            rm -f BrochureModels.kt app/src/main/java/com/mastiwul/brosursales/model/BrochureModels.kt
-          fi
+          # Hapus duplikat BrochureExporter / ProductPriceAdapter di lokasi lain jika ada
+          find app/src/main/java -type f -name "BrochureExporter.kt" ! -path "*/export/BrochureExporter.kt" -delete
+          find app/src/main/java -type f -name "ProductPriceAdapter.kt" ! -path "*/ui/ProductPriceAdapter.kt" -delete
 
-          # 1. Tulis ulang ExcelBrochureManager.kt dengan pemetaan grup operator & sub-kategori presisi
+          # 1. ExcelBrochureManager dengan Cache JSON instan + Klasifikasi Sub-Judul Kolom
           cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/excel/ExcelBrochureManager.kt
           package com.mastiwul.brosursales.excel
 
@@ -157,6 +170,8 @@ jobs:
           import org.apache.poi.ss.usermodel.DataFormatter
           import org.apache.poi.ss.usermodel.Row
           import org.apache.poi.xssf.usermodel.XSSFWorkbook
+          import org.json.JSONArray
+          import org.json.JSONObject
           import java.io.File
           import java.io.FileInputStream
           import java.io.FileOutputStream
@@ -165,6 +180,32 @@ jobs:
 
               private val formatter = DataFormatter()
               private val productCodeRegex = Regex("^[A-Z]{1,6}[0-9]{1,5}[A-Z0-9]{0,4}$")
+              private val cacheFile = File(context.filesDir, "products_cache_v2.json")
+              private val profilePrefs = context.getSharedPreferences("brosur_sales_profile", Context.MODE_PRIVATE)
+
+              fun loadSalesProfile(): SalesProfile {
+                  return SalesProfile(
+                      salesName = profilePrefs.getString("salesName", "RAMLI") ?: "RAMLI",
+                      salesPhone = profilePrefs.getString("salesPhone", "0889-9422-5695") ?: "0889-9422-5695",
+                      globalMarkup = profilePrefs.getLong("globalMarkup", 0L),
+                      showWatermark = profilePrefs.getBoolean("showWatermark", true)
+                  )
+              }
+
+              fun saveSalesProfile(profile: SalesProfile) {
+                  profilePrefs.edit()
+                      .putString("salesName", profile.salesName)
+                      .putString("salesPhone", profile.salesPhone)
+                      .putLong("globalMarkup", profile.globalMarkup)
+                      .putBoolean("showWatermark", profile.showWatermark)
+                      .apply()
+              }
+
+              fun findRawExcelAssetName(): String {
+                  val assetsList = context.assets.list("")?.toList().orEmpty()
+                  return assetsList.firstOrNull { it.endsWith(".xlsx", ignoreCase = true) }
+                      ?: "PAS_BROSUR_ NEW PROMO - copy app-1.xlsx"
+              }
 
               fun ensureLocalMasterFile(assetFileName: String): File {
                   val localFile = File(context.filesDir, assetFileName)
@@ -177,6 +218,74 @@ jobs:
                       }
                   }
                   return localFile
+              }
+
+              /**
+               * Membaca dari cache JSON lokal (< 20ms) agar UI tidak freeze.
+               * Hanya mem-parse Excel via Apache POI pada saat pertama kali atau saat reset.
+               */
+              fun loadProductsFast(assetFileName: String = findRawExcelAssetName()): List<ProductItem> {
+                  val cached = readFromCache()
+                  if (cached.isNotEmpty()) return cached
+
+                  val masterFile = ensureLocalMasterFile(assetFileName)
+                  val parsed = loadLockedProductsFromRawFile(masterFile)
+                  saveProductsCache(parsed)
+                  return parsed
+              }
+
+              fun resetFromRawAsset(assetFileName: String = findRawExcelAssetName()): List<ProductItem> {
+                  if (cacheFile.exists()) cacheFile.delete()
+                  val localFile = File(context.filesDir, assetFileName)
+                  if (localFile.exists()) localFile.delete()
+                  return loadProductsFast(assetFileName)
+              }
+
+              fun saveProductsCache(products: List<ProductItem>) {
+                  try {
+                      val arr = JSONArray()
+                      for (item in products) {
+                          val obj = JSONObject().apply {
+                              put("code", item.code)
+                              put("sheetTarget", item.sheetTarget)
+                              put("category", item.category)
+                              put("operator", item.operator)
+                              put("defaultPrice", item.defaultPrice)
+                              put("price", item.price)
+                              put("description", item.description)
+                              put("isDescriptionEditable", item.isDescriptionEditable)
+                          }
+                          arr.put(obj)
+                      }
+                      cacheFile.writeText(arr.toString())
+                  } catch (_: Exception) {
+                  }
+              }
+
+              private fun readFromCache(): List<ProductItem> {
+                  if (!cacheFile.exists() || cacheFile.length() == 0L) return emptyList()
+                  return try {
+                      val arr = JSONArray(cacheFile.readText())
+                      val list = ArrayList<ProductItem>(arr.length())
+                      for (i in 0 until arr.length()) {
+                          val obj = arr.getJSONObject(i)
+                          list.add(
+                              ProductItem(
+                                  code = obj.getString("code"),
+                                  sheetTarget = obj.getString("sheetTarget"),
+                                  category = obj.getString("category"),
+                                  operator = obj.getString("operator"),
+                                  defaultPrice = obj.getLong("defaultPrice"),
+                                  price = obj.getLong("price"),
+                                  description = obj.optString("description", ""),
+                                  isDescriptionEditable = obj.optBoolean("isDescriptionEditable", false)
+                              )
+                          )
+                      }
+                      list
+                  } catch (_: Exception) {
+                      emptyList()
+                  }
               }
 
               fun loadLockedProductsFromRawFile(excelFile: File): List<ProductItem> {
@@ -200,14 +309,14 @@ jobs:
 
                                   val detectedPrice = findPriceNearCell(row, cIndex) ?: continue
                                   val detectedDesc = findDescriptionNearCell(row, cIndex)
-                                  val (operatorGroup, subCategory) = classifyProduct(rawCode, isDataSheet)
+                                  val (operatorGroup, subHeading) = classifyProduct(rawCode, isDataSheet)
 
                                   seenCodes.add(rawCode)
                                   result.add(
                                       ProductItem(
                                           code = rawCode,
                                           sheetTarget = if (isDataSheet) "DATA(ini yg update)" else "MODEL1",
-                                          category = subCategory,
+                                          category = subHeading,
                                           operator = operatorGroup,
                                           defaultPrice = detectedPrice,
                                           price = detectedPrice,
@@ -226,34 +335,32 @@ jobs:
 
               private fun classifyProduct(code: String, isDataSheet: Boolean): Pair<String, String> {
                   if (!isDataSheet) {
-                      // Sheet 1: MODEL1 (BEPS RELOAD)
                       return when {
-                          code.startsWith("SP") && !code.startsWith("SOP") -> "PULSA PROMO" to "TSEL"
-                          code.startsWith("IPR") -> "PULSA PROMO" to "ISAT"
-                          code.startsWith("XPR") -> "PULSA PROMO" to "XL"
-                          code.startsWith("TPR") -> "PULSA PROMO" to "TRI"
-                          code.startsWith("XPLN") -> "PULSA PROMO" to "PLN"
-                          code.startsWith("GRD") -> "SALDO GRAB DRIVER" to "Grab Driver"
-                          code.startsWith("MAXC") -> "SALDO MAXIM CUSTOMER" to "Maxim Customer"
-                          code.startsWith("MAXD") -> "SALDO MAXIM DRIVER" to "Maxim Driver"
-                          code.startsWith("TPN") -> "PAKET TELP TELKOMSEL" to "Telkomsel"
-                          code.startsWith("GD") -> "SALDO GOJEK DRIVER" to "Gojek Driver"
-                          code.startsWith("GJ") -> "SALDO GOPAY CUSTOMER" to "GoPay"
-                          code.startsWith("GB") -> "SALDO OVO" to "OVO"
-                          code.startsWith("PLN") -> "PULSA REGULER PLN" to "PLN"
-                          code.startsWith("IT") -> "PAKET TELP INDOSAT" to "Indosat"
-                          code.startsWith("SOP") -> "SALDO SHOPEEPAY" to "ShopeePay"
-                          code.startsWith("DANA") -> "SALDO DANA" to "DANA"
-                          code.startsWith("FR") -> "PULSA REGULER SMARTFREN" to "Smartfren"
-                          code.startsWith("XT") -> "PAKET TELP XL" to "XL"
-                          code.startsWith("T") -> "PULSA REGULER TSEL PROMO" to "Telkomsel"
-                          code.startsWith("S") -> "PULSA REGULER TSEL" to "Telkomsel"
-                          code.startsWith("X") -> "PULSA REGULER XL/AXIS" to "XL / Axis"
-                          code.startsWith("I") -> "PULSA REGULER INDOSAT" to "Indosat"
-                          else -> "PULSA & PPOB" to "BEPS RELOAD"
+                          code.startsWith("SP") && !code.startsWith("SOP") -> "PULSA PROMO" to "PULSA PROMO - TSEL"
+                          code.startsWith("IPR") -> "PULSA PROMO" to "PULSA PROMO - ISAT"
+                          code.startsWith("XPR") -> "PULSA PROMO" to "PULSA PROMO - XL"
+                          code.startsWith("TPR") -> "PULSA PROMO" to "PULSA PROMO - TRI"
+                          code.startsWith("XPLN") -> "PULSA PROMO" to "PULSA PROMO - PLN"
+                          code.startsWith("GRD") -> "SALDO GRAB DRIVER" to "SALDO GRAB DRIVER"
+                          code.startsWith("MAXC") -> "SALDO MAXIM CUSTOMER" to "SALDO MAXIM CUSTOMER"
+                          code.startsWith("MAXD") -> "SALDO MAXIM DRIVER" to "SALDO MAXIM DRIVER"
+                          code.startsWith("TPN") -> "PAKET TELP TELKOMSEL" to "PAKET TELP TELKOMSEL"
+                          code.startsWith("GD") -> "SALDO GOJEK DRIVER" to "SALDO GOJEK DRIVER"
+                          code.startsWith("GJ") -> "SALDO GOPAY CUSTOMER" to "SALDO GOPAY CUSTOMER"
+                          code.startsWith("GB") -> "SALDO OVO" to "SALDO OVO"
+                          code.startsWith("PLN") -> "PULSA REGULER PLN" to "TOKEN PLN"
+                          code.startsWith("IT") -> "PAKET TELP INDOSAT" to "PAKET TELP INDOSAT"
+                          code.startsWith("SOP") -> "SALDO SHOPEEPAY" to "SALDO SHOPEEPAY"
+                          code.startsWith("DANA") -> "SALDO DANA" to "SALDO DANA"
+                          code.startsWith("FR") -> "PULSA REGULER SMARTFREN" to "PULSA REGULER SMARTFREN"
+                          code.startsWith("XT") -> "PAKET TELP XL" to "PAKET TELP XL"
+                          code.startsWith("T") -> "PULSA REGULER TSEL PROMO" to "PULSA REGULER TSEL PROMO"
+                          code.startsWith("S") -> "PULSA REGULER TSEL" to "PULSA REGULER TSEL"
+                          code.startsWith("X") -> "PULSA REGULER XL/AXIS" to "PULSA REGULER XL / AXIS"
+                          code.startsWith("I") -> "PULSA REGULER INDOSAT" to "PULSA REGULER INDOSAT"
+                          else -> "PULSA & PPOB" to "BEPS RELOAD LAINNYA"
                       }
                   } else {
-                      // Sheet 2: DATA(ini yg update) (PRODUK PAKET DATA BEPS)
                       return when {
                           code.startsWith("ID") -> "INDOSAT OOREDOO" to "INDOSAT FREEDOM UNLIMITED"
                           code.startsWith("IH") -> "INDOSAT OOREDOO" to "INDOSAT FREEDOM HARIAN AREA JABO"
@@ -317,7 +424,7 @@ jobs:
                       workbook.close()
                   }
 
-                  return currentProducts.map { item ->
+                  val updated = currentProducts.map { item ->
                       val newPrice = importedPrices[item.code] ?: item.price
                       val newDesc = if (item.isDescriptionEditable) {
                           importedDescs[item.code] ?: item.description
@@ -326,6 +433,8 @@ jobs:
                       }
                       item.copy(price = newPrice, description = newDesc)
                   }
+                  saveProductsCache(updated)
+                  return updated
               }
 
               fun exportUpdatedExcelFromRaw(
@@ -406,9 +515,7 @@ jobs:
                       if (targetCol >= row.lastCellNum) break
                       val cell = row.getCell(targetCol) ?: continue
                       val parsed = parseRupiahValue(cell)
-                      if (parsed != null && parsed >= 500L) {
-                          return parsed
-                      }
+                      if (parsed != null && parsed >= 500L) return parsed
                   }
                   return null
               }
@@ -420,9 +527,7 @@ jobs:
                       val cell = row.getCell(targetCol) ?: continue
                       val text = getCellString(cell).trim()
                       val numeric = parseRupiahValue(cell)
-                      if (text.isNotEmpty() && numeric == null && text.length >= 2) {
-                          return text
-                      }
+                      if (text.isNotEmpty() && numeric == null && text.length >= 2) return text
                   }
                   return ""
               }
@@ -486,27 +591,9 @@ jobs:
           }
           EOF
 
-          # 2. Deteksi BrochureExporter.kt yang ada agar package & return type tetap kompatibel 100%
-          FOUND_EXPORTER=$(find app/src/main/java -type f -name "BrochureExporter.kt" | head -n 1)
-          if [ -z "$FOUND_EXPORTER" ]; then
-            mkdir -p app/src/main/java/com/mastiwul/brosursales/export
-            FOUND_EXPORTER="app/src/main/java/com/mastiwul/brosursales/export/BrochureExporter.kt"
-            EXPORTER_PKG="package com.mastiwul.brosursales.export"
-          else
-            EXPORTER_PKG=$(grep "^[[:space:]]*package[[:space:]]" "$FOUND_EXPORTER" | head -n 1 | tr -d '\r')
-          fi
-
-          RET_TYPE="File"
-          if grep -q "):[[:space:]]*Uri" "$FOUND_EXPORTER" 2>/dev/null; then
-            RET_TYPE="Uri"
-          elif grep -q "):[[:space:]]*String" "$FOUND_EXPORTER" 2>/dev/null; then
-            RET_TYPE="String"
-          fi
-
-          echo "Updating $FOUND_EXPORTER ($EXPORTER_PKG, return type: $RET_TYPE)"
-
-          cat << EOF > "$FOUND_EXPORTER"
-          $EXPORTER_PKG
+          # 2. BrochureExporter: Menghasilkan 2 FILE TERPISAH (Depan & Belakang) untuk JPG maupun PDF
+          cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/export/BrochureExporter.kt
+          package com.mastiwul.brosursales.export
 
           import android.content.ContentValues
           import android.content.Context
@@ -518,13 +605,11 @@ jobs:
           import android.graphics.RectF
           import android.graphics.Typeface
           import android.graphics.pdf.PdfDocument
-          import android.net.Uri
           import android.os.Build
           import android.os.Environment
           import android.provider.MediaStore
           import android.text.TextPaint
           import android.text.TextUtils
-          import androidx.core.content.FileProvider
           import com.mastiwul.brosursales.model.ProductItem
           import com.mastiwul.brosursales.model.SalesProfile
           import java.io.File
@@ -535,6 +620,11 @@ jobs:
           import java.util.Date
           import java.util.Locale
 
+          data class DualExportResult(
+              val frontFile: File,
+              val backFile: File
+          )
+
           class BrochureExporter(private val context: Context) {
 
               private val rupiahFormat = DecimalFormat("#,###", DecimalFormatSymbols(Locale("id", "ID")).apply {
@@ -543,77 +633,63 @@ jobs:
 
               private fun formatPrice(price: Long): String = rupiahFormat.format(price)
 
-              private fun convertResult(file: File): $RET_TYPE {
-                  return when ("$RET_TYPE") {
-                      "Uri" -> try {
-                          FileProvider.getUriForFile(context, "\${context.packageName}.fileprovider", file)
-                      } catch (_: Exception) {
-                          Uri.fromFile(file)
-                      }
-                      "String" -> file.absolutePath
-                      else -> file
-                  } as $RET_TYPE
-              }
-
-              // Alias method agar kompatibel dengan semua pemanggilan di MainActivity / SalesEditActivity
-              fun exportToJpg(products: List<ProductItem>, profile: SalesProfile): $RET_TYPE = convertResult(generateTwoPageJpg(products, profile))
-              fun exportToJpg(profile: SalesProfile, products: List<ProductItem>): $RET_TYPE = convertResult(generateTwoPageJpg(products, profile))
-              fun exportJpg(products: List<ProductItem>, profile: SalesProfile): $RET_TYPE = convertResult(generateTwoPageJpg(products, profile))
-              fun exportJpg(profile: SalesProfile, products: List<ProductItem>): $RET_TYPE = convertResult(generateTwoPageJpg(products, profile))
-              fun exportAsJpg(products: List<ProductItem>, profile: SalesProfile): $RET_TYPE = convertResult(generateTwoPageJpg(products, profile))
-
-              fun exportToPdf(products: List<ProductItem>, profile: SalesProfile): $RET_TYPE = convertResult(generateTwoPagePdf(products, profile))
-              fun exportToPdf(profile: SalesProfile, products: List<ProductItem>): $RET_TYPE = convertResult(generateTwoPagePdf(products, profile))
-              fun exportPdf(products: List<ProductItem>, profile: SalesProfile): $RET_TYPE = convertResult(generateTwoPagePdf(products, profile))
-              fun exportPdf(profile: SalesProfile, products: List<ProductItem>): $RET_TYPE = convertResult(generateTwoPagePdf(products, profile))
-              fun exportAsPdf(products: List<ProductItem>, profile: SalesProfile): $RET_TYPE = convertResult(generateTwoPagePdf(products, profile))
-
-              private fun generateTwoPageJpg(products: List<ProductItem>, profile: SalesProfile): File {
+              /**
+               * Mengekspor 2 file JPG A4 Portrait terpisah (Halaman Depan & Halaman Belakang)
+               */
+              fun exportSeparateJpg(products: List<ProductItem>, profile: SalesProfile): DualExportResult {
                   val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+                  val safeName = profile.salesName.replace(Regex("[^A-Za-z0-9_-]"), "_")
                   val outDir = File(context.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "BrosurOnTheGo").apply { mkdirs() }
 
-                  val bmpPage1 = renderPage1BepsReload(products, profile)
-                  val filePage1 = File(outDir, "1_BEPS_RELOAD_\${profile.salesName}_\${stamp}.jpg")
-                  FileOutputStream(filePage1).use { bmpPage1.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-                  saveBitmapToGallery(bmpPage1, "1_BEPS_RELOAD_\${profile.salesName}_\${stamp}.jpg")
-                  bmpPage1.recycle()
+                  val name1 = "1_DEPAN_BEPS_RELOAD_${safeName}_${stamp}.jpg"
+                  val file1 = File(outDir, name1)
+                  val bmp1 = renderPage1BepsReload(products, profile)
+                  FileOutputStream(file1).use { bmp1.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+                  saveBitmapToGallery(bmp1, name1)
+                  bmp1.recycle()
 
-                  val bmpPage2 = renderPage2PaketData(products, profile)
-                  val filePage2 = File(outDir, "2_PAKET_DATA_BEPS_\${profile.salesName}_\${stamp}.jpg")
-                  FileOutputStream(filePage2).use { bmpPage2.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-                  saveBitmapToGallery(bmpPage2, "2_PAKET_DATA_BEPS_\${profile.salesName}_\${stamp}.jpg")
-                  bmpPage2.recycle()
+                  val name2 = "2_BELAKANG_PAKET_DATA_${safeName}_${stamp}.jpg"
+                  val file2 = File(outDir, name2)
+                  val bmp2 = renderPage2PaketData(products, profile)
+                  FileOutputStream(file2).use { bmp2.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+                  saveBitmapToGallery(bmp2, name2)
+                  bmp2.recycle()
 
-                  return filePage1
+                  return DualExportResult(frontFile = file1, backFile = file2)
               }
 
-              private fun generateTwoPagePdf(products: List<ProductItem>, profile: SalesProfile): File {
+              /**
+               * Mengekspor 2 file PDF A4 Portrait terpisah (1_DEPAN...pdf & 2_BELAKANG...pdf)
+               */
+              fun exportSeparatePdf(products: List<ProductItem>, profile: SalesProfile): DualExportResult {
                   val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+                  val safeName = profile.salesName.replace(Regex("[^A-Za-z0-9_-]"), "_")
                   val outDir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS), "BrosurOnTheGo").apply { mkdirs() }
-                  val pdfFile = File(outDir, "BROSUR_BEPS_FULL_A4_\${profile.salesName}_\${stamp}.pdf")
+                  val drawPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
-                  val bmpPage1 = renderPage1BepsReload(products, profile)
-                  val bmpPage2 = renderPage2PaketData(products, profile)
+                  // File PDF 1: Halaman Depan (Sheet MODEL1)
+                  val file1 = File(outDir, "1_DEPAN_BEPS_RELOAD_${safeName}_${stamp}.pdf")
+                  val bmp1 = renderPage1BepsReload(products, profile)
+                  val pdf1 = PdfDocument()
+                  val page1 = pdf1.startPage(PdfDocument.PageInfo.Builder(595, 842, 1).create())
+                  page1.canvas.drawBitmap(bmp1, null, Rect(0, 0, 595, 842), drawPaint)
+                  pdf1.finishPage(page1)
+                  FileOutputStream(file1).use { pdf1.writeTo(it) }
+                  pdf1.close()
+                  bmp1.recycle()
 
-                  val pdf = PdfDocument()
-                  val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                  // File PDF 2: Halaman Belakang (Sheet DATA)
+                  val file2 = File(outDir, "2_BELAKANG_PAKET_DATA_${safeName}_${stamp}.pdf")
+                  val bmp2 = renderPage2PaketData(products, profile)
+                  val pdf2 = PdfDocument()
+                  val page2 = pdf2.startPage(PdfDocument.PageInfo.Builder(595, 842, 1).create())
+                  page2.canvas.drawBitmap(bmp2, null, Rect(0, 0, 595, 842), drawPaint)
+                  pdf2.finishPage(page2)
+                  FileOutputStream(file2).use { pdf2.writeTo(it) }
+                  pdf2.close()
+                  bmp2.recycle()
 
-                  // Halaman 1: BEPS RELOAD (A4 Portrait 595 x 842 pt)
-                  val page1 = pdf.startPage(PdfDocument.PageInfo.Builder(595, 842, 1).create())
-                  page1.canvas.drawBitmap(bmpPage1, null, Rect(0, 0, 595, 842), paint)
-                  pdf.finishPage(page1)
-
-                  // Halaman 2: PRODUK PAKET DATA BEPS (A4 Portrait 595 x 842 pt)
-                  val page2 = pdf.startPage(PdfDocument.PageInfo.Builder(595, 842, 2).create())
-                  page2.canvas.drawBitmap(bmpPage2, null, Rect(0, 0, 595, 842), paint)
-                  pdf.finishPage(page2)
-
-                  FileOutputStream(pdfFile).use { pdf.writeTo(it) }
-                  pdf.close()
-                  bmpPage1.recycle()
-                  bmpPage2.recycle()
-
-                  return pdfFile
+                  return DualExportResult(frontFile = file1, backFile = file2)
               }
 
               private fun saveBitmapToGallery(bitmap: Bitmap, displayName: String) {
@@ -629,7 +705,7 @@ jobs:
                       val resolver = context.contentResolver
                       val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
                       resolver.openOutputStream(uri)?.use { out ->
-                          bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                          bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
                       }
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                           values.clear()
@@ -641,12 +717,12 @@ jobs:
               }
 
               // =========================================================================
-              // HALAMAN 1: BEPS RELOAD (3 KOLOM A4 PORTRAIT - SESUAI SHEET MODEL1)
+              // HALAMAN 1 (DEPAN): BEPS RELOAD (3 KOLOM A4 PORTRAIT - SHEET MODEL1)
               // =========================================================================
               private fun renderPage1BepsReload(products: List<ProductItem>, profile: SalesProfile): Bitmap {
                   val W = 2480
                   val H = 3508
-                  val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
+                  val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.RGB_565)
                   val canvas = Canvas(bmp)
                   canvas.drawColor(Color.WHITE)
 
@@ -662,11 +738,9 @@ jobs:
                   val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
                   val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
 
-                  // --- HEADER ATAS ---
                   val headerTop = margin
                   val headerH = 175f
 
-                  // Logo BEPS kiri
                   textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD_ITALIC)
                   textPaint.textSize = 84f
                   textPaint.color = Color.parseColor("#0D2B52")
@@ -674,13 +748,11 @@ jobs:
                   fillPaint.color = Color.parseColor("#D32F2F")
                   canvas.drawRect(margin + 12f, headerTop + 108f, margin + 275f, headerTop + 120f, fillPaint)
 
-                  // Judul Tengah
                   textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                   textPaint.textSize = 72f
                   textPaint.color = Color.BLACK
                   val titleStr = "BEPS RELOAD"
-                  val titleW = textPaint.measureText(titleStr)
-                  canvas.drawText(titleStr, (W - titleW) / 2f, headerTop + 76f, textPaint)
+                  canvas.drawText(titleStr, (W - textPaint.measureText(titleStr)) / 2f, headerTop + 76f, textPaint)
 
                   val addrBox = RectF(520f, headerTop + 94f, W - 520f, headerTop + 144f)
                   canvas.drawRect(addrBox, borderPaint)
@@ -688,7 +760,6 @@ jobs:
                   val addrStr = "JL WR SUPRATMAN NO 10 KAMPUNG UTAN CIPUTAT TIMUR"
                   canvas.drawText(addrStr, addrBox.centerX() - textPaint.measureText(addrStr) / 2f, addrBox.centerY() + 10f, textPaint)
 
-                  // Badge kanan: Transaksi Non STOP 24 JAM
                   val badgeBox = RectF(W - margin - 380f, headerTop + 14f, W - margin, headerTop + 146f)
                   canvas.drawRect(badgeBox, borderPaint)
                   textPaint.textSize = 26f
@@ -701,7 +772,6 @@ jobs:
                   val s2 = "24 JAM"
                   canvas.drawText(s2, badgeBox.centerX() - textPaint.measureText(s2) / 2f, badgeBox.top + 108f, textPaint)
 
-                  // --- 3 KOLOM UTAMA ---
                   val gridTop = headerTop + headerH + 12f
                   val footerH = 42f
                   val gridBottom = H - margin - footerH
@@ -720,7 +790,6 @@ jobs:
 
                   fun itemsOf(op: String) = modelItems.filter { it.operator.equals(op, ignoreCase = true) }
 
-                  // KOLOM 1
                   val col1Blocks = listOf(
                       BoxBlock("PULSA PROMO !!!", Color.parseColor("#D32F2F"), "", Color.WHITE, Color.BLACK, itemsOf("PULSA PROMO"), groupBySubCat = true),
                       BoxBlock("SALDO GRAB DRIVER", Color.BLACK, "Grab\ndriver", Color.parseColor("#00B14F"), Color.WHITE, itemsOf("SALDO GRAB DRIVER")),
@@ -730,7 +799,6 @@ jobs:
                       BoxBlock("PAKET TELP TELKOMSEL", Color.BLACK, "PAKET TELP\nALL OPR", Color.parseColor("#1E293B"), Color.WHITE, itemsOf("PAKET TELP TELKOMSEL"))
                   )
 
-                  // KOLOM 2
                   val col2Blocks = listOf(
                       BoxBlock("SALDO GOJEK DRIVER", Color.BLACK, "driver", Color.parseColor("#00AA13"), Color.WHITE, itemsOf("SALDO GOJEK DRIVER")),
                       BoxBlock("SALDO GOPAY CUSTOMER", Color.BLACK, "gojek", Color.parseColor("#00AA13"), Color.WHITE, itemsOf("SALDO GOPAY CUSTOMER")),
@@ -741,7 +809,6 @@ jobs:
                       BoxBlock("PAKET TELP INDOSAT", Color.BLACK, "PAKET TELP\nISAT", Color.parseColor("#FFD600"), Color.BLACK, itemsOf("PAKET TELP INDOSAT"))
                   )
 
-                  // KOLOM 3
                   val col3Blocks = listOf(
                       BoxBlock("SALDO SHOPEEPAY", Color.BLACK, "SPay", Color.parseColor("#EE4D2D"), Color.WHITE, itemsOf("SALDO SHOPEEPAY")),
                       BoxBlock("SALDO DANA", Color.BLACK, "DANA", Color.parseColor("#118EEA"), Color.WHITE, itemsOf("SALDO DANA")),
@@ -753,7 +820,7 @@ jobs:
                   fun drawProductColumn(colIndex: Int, blocks: List<BoxBlock>, extraBottomHeight: Float) {
                       val xLeft = margin + colIndex * (colW + colGap)
                       val totalRows = blocks.sumOf { maxOf(it.items.size, 1) }
-                      val headersOverhead = blocks.size * 74f + (blocks.size - 1) * 10f
+                      val headersOverhead = blocks.size * 72f + (blocks.size - 1) * 10f
                       val availForRows = (gridBottom - gridTop - extraBottomHeight - headersOverhead).coerceAtLeast(400f)
                       val rowH = (availForRows / totalRows.coerceAtLeast(1)).coerceIn(26f, 44f)
 
@@ -768,7 +835,6 @@ jobs:
                           val subHeaderH = 34f
                           val bodyH = rowsCount * rowH
 
-                          // Header Blok
                           fillPaint.color = blk.headerColor
                           canvas.drawRect(xLeft, curY, xLeft + colW, curY + titleH, fillPaint)
                           canvas.drawRect(xLeft, curY, xLeft + colW, curY + titleH, borderPaint)
@@ -778,7 +844,6 @@ jobs:
                           canvas.drawText(blk.title, xLeft + (colW - textPaint.measureText(blk.title)) / 2f, curY + 27f, textPaint)
                           curY += titleH
 
-                          // Sub-header OPERATOR | KODE | HARGA
                           fillPaint.color = Color.parseColor("#E2E8F0")
                           canvas.drawRect(xLeft, curY, xLeft + colW, curY + subHeaderH, fillPaint)
                           canvas.drawRect(xLeft, curY, xLeft + oprColW, curY + subHeaderH, borderPaint)
@@ -802,7 +867,6 @@ jobs:
                           }
 
                           if (blk.groupBySubCat) {
-                              // Pulsa Promo: merge sel operator per sub-kategori (TSEL, ISAT, XL, TRI, PLN)
                               var idx = 0
                               while (idx < blk.items.size) {
                                   val subCat = blk.items[idx].category
@@ -816,11 +880,11 @@ jobs:
                                   textPaint.color = Color.parseColor("#B91C1C")
                                   textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                                   textPaint.textSize = fontSize
-                                  canvas.drawText(subCat, xLeft + (oprColW - textPaint.measureText(subCat)) / 2f, groupTop + groupSpanH / 2f + fontSize * 0.35f, textPaint)
+                                  val shortOpr = subCat.removePrefix("PULSA PROMO - ")
+                                  canvas.drawText(shortOpr, xLeft + (oprColW - textPaint.measureText(shortOpr)) / 2f, groupTop + groupSpanH / 2f + fontSize * 0.35f, textPaint)
                                   idx = endIdx + 1
                               }
                           } else {
-                              // Kotak Logo/Badge Operator di sisi kiri
                               val pad = 8f
                               val badgeRect = RectF(xLeft + pad, bodyTop + pad, xLeft + oprColW - pad, bodyTop + bodyH - pad)
                               canvas.drawRect(xLeft, bodyTop, xLeft + oprColW, bodyTop + bodyH, borderPaint)
@@ -837,7 +901,6 @@ jobs:
                               }
                           }
 
-                          // Baris Kode & Harga
                           blk.items.forEachIndexed { i, item ->
                               val rTop = bodyTop + i * rowH
                               val rBot = rTop + rowH
@@ -857,13 +920,11 @@ jobs:
                           curY = bodyTop + bodyH + 10f
                       }
 
-                      // --- KOTAK INFORMASI BAWAH TIAP KOLOM ---
                       val boxTop = curY
                       val boxBot = gridBottom
                       if (boxBot - boxTop > 120f) {
                           when (colIndex) {
                               0 -> {
-                                  // CARA TRANSAKSI
                                   fillPaint.color = Color.BLACK
                                   canvas.drawRect(xLeft, boxTop, xLeft + colW, boxTop + 36f, fillPaint)
                                   textPaint.color = Color.WHITE
@@ -889,7 +950,6 @@ jobs:
                                   }
                               }
                               1 -> {
-                                  // CUSTOMER SERVICE & ONLINE CENTER
                                   fillPaint.color = Color.BLACK
                                   canvas.drawRect(xLeft, boxTop, xLeft + colW, boxTop + 36f, fillPaint)
                                   textPaint.color = Color.WHITE
@@ -918,7 +978,6 @@ jobs:
                                   canvas.drawText(wa1, xLeft + (colW - textPaint.measureText(wa1)) / 2f, midY + 72f, textPaint)
                               }
                               2 -> {
-                                  // BAYAR TAGIHAN + INFORMASI LEBIH LANJUT (HUB SALES)
                                   fillPaint.color = Color.BLACK
                                   canvas.drawRect(xLeft, boxTop, xLeft + colW, boxTop + 36f, fillPaint)
                                   textPaint.color = Color.WHITE
@@ -957,7 +1016,7 @@ jobs:
                                   canvas.drawRect(xLeft, hubTop + 32f, xLeft + colW, boxBot, borderPaint)
                                   textPaint.color = Color.BLACK
                                   textPaint.textSize = 26f
-                                  val sName = "HUB : \${profile.salesName.uppercase()}"
+                                  val sName = "HUB : ${profile.salesName.uppercase()}"
                                   canvas.drawText(sName, xLeft + (colW - textPaint.measureText(sName)) / 2f, hubTop + 66f, textPaint)
                                   textPaint.textSize = 31f
                                   canvas.drawText(profile.salesPhone, xLeft + (colW - textPaint.measureText(profile.salesPhone)) / 2f, hubTop + 104f, textPaint)
@@ -970,7 +1029,6 @@ jobs:
                   drawProductColumn(1, col2Blocks, 230f)
                   drawProductColumn(2, col3Blocks, 320f)
 
-                  // Watermark kroscek bawah
                   if (profile.showWatermark) {
                       textPaint.color = Color.parseColor("#64748B")
                       textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.ITALIC)
@@ -983,12 +1041,12 @@ jobs:
               }
 
               // =========================================================================
-              // HALAMAN 2: PRODUK PAKET DATA BEPS (2 KOLOM + SIDEBAR WARNA VERTIKAL)
+              // HALAMAN 2 (BELAKANG): PRODUK PAKET DATA BEPS (2 KOLOM + SIDEBAR WARNA)
               // =========================================================================
               private fun renderPage2PaketData(products: List<ProductItem>, profile: SalesProfile): Bitmap {
                   val W = 2480
                   val H = 3508
-                  val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
+                  val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.RGB_565)
                   val canvas = Canvas(bmp)
                   canvas.drawColor(Color.WHITE)
 
@@ -1009,7 +1067,6 @@ jobs:
                   val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
                   val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
 
-                  // --- HEADER HITAM ATAS ---
                   val headerTop = margin
                   val headerH = 92f
                   fillPaint.color = Color.BLACK
@@ -1018,16 +1075,14 @@ jobs:
                   textPaint.color = Color.WHITE
                   textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                   textPaint.textSize = 46f
-                  val title = "PRODUK PAKET DATA BEPS"
-                  canvas.drawText(title, margin + 28f, headerTop + 62f, textPaint)
+                  canvas.drawText("PRODUK PAKET DATA BEPS", margin + 28f, headerTop + 62f, textPaint)
 
-                  // Kotak Kontak Sales di Kanan Header
                   val csBox = RectF(W - margin - 690f, headerTop + 14f, W - margin - 16f, headerTop + headerH - 14f)
                   fillPaint.color = Color.WHITE
                   canvas.drawRect(csBox, fillPaint)
                   textPaint.color = Color.BLACK
                   textPaint.textSize = 26f
-                  val csStr = "HUB : \${profile.salesName.uppercase()} (\${profile.salesPhone})"
+                  val csStr = "HUB : ${profile.salesName.uppercase()} (${profile.salesPhone})"
                   canvas.drawText(csStr, csBox.centerX() - textPaint.measureText(csStr) / 2f, csBox.centerY() + 9f, textPaint)
 
                   data class SubGroupSpec(val subTitle: String, val items: List<ProductItem>)
@@ -1091,7 +1146,6 @@ jobs:
                       val priceW = 152f
                       val descW = halfW - oprW - codeW - priceW
 
-                      // Header Kolom: OPR | KODE | HARGA | KETERANGAN
                       fillPaint.color = Color.parseColor("#1E293B")
                       canvas.drawRect(x0, tableTop, x1, tableTop + colHeaderH, fillPaint)
                       canvas.drawRect(x0, tableTop, x0 + oprW, tableTop + colHeaderH, borderPaint)
@@ -1121,7 +1175,6 @@ jobs:
                           val opStartY = curY
 
                           for (sub in op.subGroups) {
-                              // Bar Sub-Kategori Hitam (hanya selebar KODE + HARGA + KETERANGAN di kanan sidebar OPR)
                               fillPaint.color = Color.BLACK
                               canvas.drawRect(x0 + oprW, curY, x1, curY + subHeaderH, fillPaint)
                               canvas.drawRect(x0 + oprW, curY, x1, curY + subHeaderH, borderPaint)
@@ -1157,7 +1210,6 @@ jobs:
                           }
 
                           val opEndY = curY
-                          // Sidebar Vertikal Berwarna di sisi kiri (OPR)
                           fillPaint.color = op.sidebarBg
                           canvas.drawRect(x0, opStartY, x0 + oprW, opEndY, fillPaint)
                           canvas.drawRect(x0, opStartY, x0 + oprW, opEndY, borderPaint)
@@ -1178,10 +1230,8 @@ jobs:
                   drawDataHalf(isRight = false, operators = leftOperators)
                   drawDataHalf(isRight = true, operators = rightOperators)
 
-                  // Garis pembatas vertikal tebal di tengah A4
                   canvas.drawLine(margin + halfW, tableTop, margin + halfW, tableBottom, thickDividerPaint)
 
-                  // Footer & Watermark kroscek
                   textPaint.color = Color.parseColor("#334155")
                   textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
                   textPaint.textSize = 20f
@@ -1199,7 +1249,851 @@ jobs:
           }
           EOF
 
-          # 3. Sinkronkan AboutActivity & activity_about.xml
+          # 3. Adapter & Layout Item Produk Ringan (tanpa lag saat scroll/edit)
+          cat << 'EOF' > app/src/main/res/layout/item_product_price.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:layout_marginBottom="8dp"
+              android:background="#FFFFFF"
+              android:elevation="1dp"
+              android:orientation="vertical"
+              android:padding="12dp">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:gravity="center_vertical"
+                  android:orientation="horizontal">
+
+                  <TextView
+                      android:id="@+id/tvCode"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:background="#1E3A5F"
+                      android:paddingLeft="8dp"
+                      android:paddingTop="3dp"
+                      android:paddingRight="8dp"
+                      android:paddingBottom="3dp"
+                      android:text="GD20"
+                      android:textColor="#FFFFFF"
+                      android:textSize="12sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:id="@+id/tvSubHeading"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_marginStart="8dp"
+                      android:layout_weight="1"
+                      android:ellipsize="end"
+                      android:maxLines="1"
+                      android:text="SALDO GOJEK DRIVER"
+                      android:textColor="#0F172A"
+                      android:textSize="12sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:id="@+id/tvSheetBadge"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:background="#E2E8F0"
+                      android:paddingLeft="6dp"
+                      android:paddingTop="2dp"
+                      android:paddingRight="6dp"
+                      android:paddingBottom="2dp"
+                      android:text="DEPAN"
+                      android:textColor="#334155"
+                      android:textSize="10sp"
+                      android:textStyle="bold" />
+              </LinearLayout>
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="8dp"
+                  android:gravity="center_vertical"
+                  android:orientation="horizontal">
+
+                  <EditText
+                      android:id="@+id/etDescription"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1.35"
+                      android:background="@android:drawable/edit_text"
+                      android:hint="Keterangan paket"
+                      android:inputType="text"
+                      android:maxLines="1"
+                      android:padding="8dp"
+                      android:textColor="#1E293B"
+                      android:textSize="13sp" />
+
+                  <EditText
+                      android:id="@+id/etPrice"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_marginStart="8dp"
+                      android:layout_weight="0.85"
+                      android:background="@android:drawable/edit_text"
+                      android:gravity="end"
+                      android:hint="Harga"
+                      android:inputType="number"
+                      android:maxLines="1"
+                      android:padding="8dp"
+                      android:textColor="#0F172A"
+                      android:textSize="13sp"
+                      android:textStyle="bold" />
+              </LinearLayout>
+          </LinearLayout>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/ui/ProductPriceAdapter.kt
+          package com.mastiwul.brosursales.ui
+
+          import android.text.Editable
+          import android.text.TextWatcher
+          import android.view.LayoutInflater
+          import android.view.ViewGroup
+          import androidx.recyclerview.widget.RecyclerView
+          import com.mastiwul.brosursales.databinding.ItemProductPriceBinding
+          import com.mastiwul.brosursales.model.ProductItem
+
+          class ProductPriceAdapter(
+              private var items: List<ProductItem>,
+              private val onItemUpdated: (ProductItem) -> Unit
+          ) : RecyclerView.Adapter<ProductPriceAdapter.VH>() {
+
+              inner class VH(val binding: ItemProductPriceBinding) : RecyclerView.ViewHolder(binding.root) {
+                  var priceWatcher: TextWatcher? = null
+                  var descWatcher: TextWatcher? = null
+              }
+
+              fun submitList(newList: List<ProductItem>) {
+                  items = newList
+                  notifyDataSetChanged()
+              }
+
+              override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+                  val binding = ItemProductPriceBinding.inflate(LayoutInflater.from(parent.context), parent, false)
+                  return VH(binding)
+              }
+
+              override fun getItemCount(): Int = items.size
+
+              override fun onBindViewHolder(holder: VH, position: Int) {
+                  val item = items[position]
+                  val b = holder.binding
+
+                  holder.priceWatcher?.let { b.etPrice.removeTextChangedListener(it) }
+                  holder.descWatcher?.let { b.etDescription.removeTextChangedListener(it) }
+
+                  b.tvCode.text = item.code
+                  b.tvSubHeading.text = item.category
+                  val isBackSheet = item.sheetTarget.contains("DATA", ignoreCase = true)
+                  b.tvSheetBadge.text = if (isBackSheet) "BELAKANG" else "DEPAN"
+
+                  b.etPrice.setText(item.price.toString())
+
+                  if (item.isDescriptionEditable) {
+                      b.etDescription.isEnabled = true
+                      b.etDescription.alpha = 1.0f
+                      b.etDescription.setText(item.description)
+                  } else {
+                      b.etDescription.isEnabled = false
+                      b.etDescription.alpha = 0.65f
+                      b.etDescription.setText(if (item.description.isNotBlank()) item.description else item.category)
+                  }
+
+                  val pWatcher = object : TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                      override fun afterTextChanged(s: Editable?) {
+                          val newVal = s?.toString()?.filter { it.isDigit() }?.toLongOrNull() ?: return
+                          val idx = holder.bindingAdapterPosition
+                          if (idx != RecyclerView.NO_POSITION && idx < items.size) {
+                              val updated = items[idx].copy(price = newVal)
+                              (items as? MutableList)?.set(idx, updated)
+                              onItemUpdated(updated)
+                          }
+                      }
+                  }
+                  holder.priceWatcher = pWatcher
+                  b.etPrice.addTextChangedListener(pWatcher)
+
+                  if (item.isDescriptionEditable) {
+                      val dWatcher = object : TextWatcher {
+                          override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                          override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                          override fun afterTextChanged(s: Editable?) {
+                              val newDesc = s?.toString().orEmpty()
+                              val idx = holder.bindingAdapterPosition
+                              if (idx != RecyclerView.NO_POSITION && idx < items.size) {
+                                  val updated = items[idx].copy(description = newDesc)
+                                  (items as? MutableList)?.set(idx, updated)
+                                  onItemUpdated(updated)
+                              }
+                          }
+                      }
+                      holder.descWatcher = dWatcher
+                      b.etDescription.addTextChangedListener(dWatcher)
+                  }
+              }
+          }
+          EOF
+
+          # 4. Activity Utama & SalesEditActivity (Ringan, Filter Sub-Judul Kolom, Ekspor 2 File Terpisah)
+          cat << 'EOF' > app/src/main/res/layout/activity_main.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#F1F5F9"
+              android:orientation="vertical">
+
+              <!-- Header Bar -->
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:background="#0F294A"
+                  android:gravity="center_vertical"
+                  android:orientation="horizontal"
+                  android:padding="12dp">
+
+                  <LinearLayout
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:orientation="vertical">
+
+                      <TextView
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="Brosur On The Go"
+                          android:textColor="#FFFFFF"
+                          android:textSize="17sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:id="@+id/tvSubtitleInfo"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="Memuat data..."
+                          android:textColor="#CBD5E1"
+                          android:textSize="12sp" />
+                  </LinearLayout>
+
+                  <Button
+                      android:id="@+id/btnSalesProfile"
+                      style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                      android:layout_width="wrap_content"
+                      android:layout_height="36dp"
+                      android:paddingLeft="10dp"
+                      android:paddingRight="10dp"
+                      android:text="Profil Sales"
+                      android:textColor="#FFFFFF"
+                      android:textSize="11sp" />
+
+                  <Button
+                      android:id="@+id/btnAbout"
+                      style="@style/Widget.MaterialComponents.Button.TextButton"
+                      android:layout_width="wrap_content"
+                      android:layout_height="36dp"
+                      android:text="Info"
+                      android:textColor="#FACC15"
+                      android:textSize="12sp" />
+              </LinearLayout>
+
+              <!-- Filter Sheet & Sub-Judul Kolom -->
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:background="#FFFFFF"
+                  android:elevation="2dp"
+                  android:orientation="vertical"
+                  android:padding="10dp">
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:gravity="center_vertical"
+                      android:orientation="horizontal">
+
+                      <Spinner
+                          android:id="@+id/spinnerSheet"
+                          android:layout_width="0dp"
+                          android:layout_height="40dp"
+                          android:layout_weight="1" />
+
+                      <Button
+                          android:id="@+id/btnPickSubHeading"
+                          style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                          android:layout_width="wrap_content"
+                          android:layout_height="40dp"
+                          android:layout_marginStart="6dp"
+                          android:text="Pilih Sub-Judul"
+                          android:textSize="11sp" />
+                  </LinearLayout>
+
+                  <Spinner
+                      android:id="@+id/spinnerSubHeading"
+                      android:layout_width="match_parent"
+                      android:layout_height="42dp"
+                      android:layout_marginTop="6dp" />
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="6dp"
+                      android:gravity="center_vertical"
+                      android:orientation="horizontal">
+
+                      <EditText
+                          android:id="@+id/etSearch"
+                          android:layout_width="0dp"
+                          android:layout_height="40dp"
+                          android:layout_weight="1"
+                          android:background="@android:drawable/edit_text"
+                          android:hint="Cari kode / paket (contoh: GD20, DANA)..."
+                          android:inputType="text"
+                          android:maxLines="1"
+                          android:paddingLeft="10dp"
+                          android:paddingRight="10dp"
+                          android:textSize="13sp" />
+
+                      <Button
+                          android:id="@+id/btnMoreActions"
+                          style="@style/Widget.MaterialComponents.Button.TextButton"
+                          android:layout_width="wrap_content"
+                          android:layout_height="40dp"
+                          android:text="Menu Excel ▾"
+                          android:textSize="12sp" />
+                  </LinearLayout>
+              </LinearLayout>
+
+              <!-- Loading Bar -->
+              <ProgressBar
+                  android:id="@+id/progressBar"
+                  style="?android:attr/progressBarStyleHorizontal"
+                  android:layout_width="match_parent"
+                  android:layout_height="4dp"
+                  android:indeterminate="true"
+                  android:visibility="gone" />
+
+              <!-- Daftar Produk -->
+              <androidx.recyclerview.widget.RecyclerView
+                  android:id="@+id/rvProducts"
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1"
+                  android:clipToPadding="false"
+                  android:padding="10dp" />
+
+              <!-- Bottom Action Bar: Ekspor 2 File Terpisah (Depan & Belakang) -->
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:background="#FFFFFF"
+                  android:elevation="6dp"
+                  android:orientation="horizontal"
+                  android:padding="8dp">
+
+                  <Button
+                      android:id="@+id/btnSaveChanges"
+                      android:layout_width="0dp"
+                      android:layout_height="44dp"
+                      android:layout_weight="0.9"
+                      android:backgroundTint="#0F766E"
+                      android:text="Simpan"
+                      android:textColor="#FFFFFF"
+                      android:textSize="12sp" />
+
+                  <Button
+                      android:id="@+id/btnExportJpg"
+                      android:layout_width="0dp"
+                      android:layout_height="44dp"
+                      android:layout_marginStart="6dp"
+                      android:layout_weight="1.15"
+                      android:backgroundTint="#1D4ED8"
+                      android:text="JPG (2 File)"
+                      android:textColor="#FFFFFF"
+                      android:textSize="12sp" />
+
+                  <Button
+                      android:id="@+id/btnExportPdf"
+                      android:layout_width="0dp"
+                      android:layout_height="44dp"
+                      android:layout_marginStart="6dp"
+                      android:layout_weight="1.15"
+                      android:backgroundTint="#B91C1C"
+                      android:text="PDF (2 File)"
+                      android:textColor="#FFFFFF"
+                      android:textSize="12sp" />
+              </LinearLayout>
+          </LinearLayout>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/MainActivity.kt
+          package com.mastiwul.brosursales
+
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.text.Editable
+          import android.text.TextWatcher
+          import android.view.View
+          import android.widget.AdapterView
+          import android.widget.ArrayAdapter
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.Toast
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.FileProvider
+          import androidx.recyclerview.widget.LinearLayoutManager
+          import com.mastiwul.brosursales.about.AboutActivity
+          import com.mastiwul.brosursales.auth.LoginActivity
+          import com.mastiwul.brosursales.auth.SessionManager
+          import com.mastiwul.brosursales.databinding.ActivityMainBinding
+          import com.mastiwul.brosursales.excel.ExcelBrochureManager
+          import com.mastiwul.brosursales.export.BrochureExporter
+          import com.mastiwul.brosursales.export.DualExportResult
+          import com.mastiwul.brosursales.model.ProductItem
+          import com.mastiwul.brosursales.model.SalesProfile
+          import com.mastiwul.brosursales.ui.ProductPriceAdapter
+          import java.io.File
+          import java.util.concurrent.Executors
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var binding: ActivityMainBinding
+              private lateinit var excelManager: ExcelBrochureManager
+              private lateinit var exporter: BrochureExporter
+              private lateinit var adapter: ProductPriceAdapter
+
+              private val executor = Executors.newSingleThreadExecutor()
+              private var allProducts: MutableList<ProductItem> = mutableListOf()
+              private var salesProfile: SalesProfile = SalesProfile()
+
+              private var selectedSheetIndex = 0
+              private var selectedSubHeading = "SEMUA"
+              private var searchQuery = ""
+              private var subHeadingValues: List<String> = listOf("SEMUA")
+
+              private val importExcelLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+                  if (uri != null) {
+                      setBusy(true, "Mengimpor harga dari Excel...")
+                      executor.execute {
+                          try {
+                              val updated = excelManager.importPricesByCode(uri, allProducts)
+                              runOnUiThread {
+                                  allProducts = updated.toMutableList()
+                                  setBusy(false)
+                                  refreshSubHeadingSpinner()
+                                  applyFilters()
+                                  Toast.makeText(this, "Harga Excel berhasil diimpor!", Toast.LENGTH_SHORT).show()
+                              }
+                          } catch (e: Exception) {
+                              runOnUiThread {
+                                  setBusy(false)
+                                  Toast.makeText(this, "Gagal impor Excel: ${e.message}", Toast.LENGTH_LONG).show()
+                              }
+                          }
+                      }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  binding = ActivityMainBinding.inflate(layoutInflater)
+                  setContentView(binding.root)
+
+                  excelManager = ExcelBrochureManager(this)
+                  exporter = BrochureExporter(this)
+                  salesProfile = excelManager.loadSalesProfile()
+
+                  setupRecyclerView()
+                  setupFiltersAndButtons()
+                  loadProductsAsync(forceReset = false)
+              }
+
+              private fun setupRecyclerView() {
+                  adapter = ProductPriceAdapter(emptyList()) { updatedItem ->
+                      val idx = allProducts.indexOfFirst { it.code == updatedItem.code }
+                      if (idx >= 0) {
+                          allProducts[idx] = updatedItem
+                      }
+                  }
+                  binding.rvProducts.layoutManager = LinearLayoutManager(this)
+                  binding.rvProducts.setHasFixedSize(false)
+                  binding.rvProducts.adapter = adapter
+              }
+
+              private fun setupFiltersAndButtons() {
+                  val sheetOptions = listOf(
+                      "Semua Sheet (Depan & Belakang)",
+                      "Halaman Depan (BEPS RELOAD)",
+                      "Halaman Belakang (PAKET DATA)"
+                  )
+                  val sheetAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, sheetOptions).apply {
+                      setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+                  }
+                  binding.spinnerSheet.adapter = sheetAdapter
+                  binding.spinnerSheet.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                          selectedSheetIndex = pos
+                          selectedSubHeading = "SEMUA"
+                          refreshSubHeadingSpinner()
+                          applyFilters()
+                      }
+                      override fun onNothingSelected(parent: AdapterView<*>?) {}
+                  }
+
+                  binding.spinnerSubHeading.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                          if (pos in subHeadingValues.indices) {
+                              selectedSubHeading = subHeadingValues[pos]
+                              applyFilters()
+                          }
+                      }
+                      override fun onNothingSelected(parent: AdapterView<*>?) {}
+                  }
+
+                  binding.btnPickSubHeading.setOnClickListener {
+                      showSubHeadingPickerDialog()
+                  }
+
+                  binding.etSearch.addTextChangedListener(object : TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                      override fun afterTextChanged(s: Editable?) {
+                          searchQuery = s?.toString()?.trim().orEmpty()
+                          applyFilters()
+                      }
+                  })
+
+                  binding.btnSalesProfile.setOnClickListener { showSalesProfileDialog() }
+                  binding.btnAbout.setOnClickListener { startActivity(Intent(this, AboutActivity::class.java)) }
+
+                  binding.btnMoreActions.setOnClickListener {
+                      val menuItems = arrayOf(
+                          "Import Harga dari File .xlsx",
+                          "Export Update ke File .xlsx",
+                          "Terapkan Markup Harga Global (+Rp)",
+                          "Reset Harga ke Master Bawaan",
+                          "Logout"
+                      )
+                      AlertDialog.Builder(this)
+                          .setTitle("Menu Excel & Pengaturan")
+                          .setItems(menuItems) { _, which ->
+                              when (which) {
+                                  0 -> importExcelLauncher.launch("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                                  1 -> exportUpdatedExcelAsync()
+                                  2 -> showGlobalMarkupDialog()
+                                  3 -> loadProductsAsync(forceReset = true)
+                                  4 -> {
+                                      SessionManager(this).logout()
+                                      startActivity(Intent(this, LoginActivity::class.java))
+                                      finish()
+                                  }
+                              }
+                          }
+                          .show()
+                  }
+
+                  binding.btnSaveChanges.setOnClickListener {
+                      val snapshot = allProducts.toList()
+                      executor.execute {
+                          excelManager.saveProductsCache(snapshot)
+                          runOnUiThread {
+                              Toast.makeText(this, "Perubahan harga tersimpan!", Toast.LENGTH_SHORT).show()
+                          }
+                      }
+                  }
+
+                  binding.btnExportJpg.setOnClickListener {
+                      runDualExport(isPdf = false)
+                  }
+
+                  binding.btnExportPdf.setOnClickListener {
+                      runDualExport(isPdf = true)
+                  }
+              }
+
+              private fun loadProductsAsync(forceReset: Boolean) {
+                  setBusy(true, if (forceReset) "Mereset data master Excel..." else "Memuat katalog produk...")
+                  executor.execute {
+                      val loaded = if (forceReset) {
+                          excelManager.resetFromRawAsset()
+                      } else {
+                          excelManager.loadProductsFast()
+                      }
+                      runOnUiThread {
+                          allProducts = loaded.toMutableList()
+                          setBusy(false)
+                          refreshSubHeadingSpinner()
+                          applyFilters()
+                      }
+                  }
+              }
+
+              private fun refreshSubHeadingSpinner() {
+                  val sheetFiltered = filterBySheet(allProducts)
+                  val groupedCounts = linkedMapOf<String, Int>()
+                  for (item in sheetFiltered) {
+                      groupedCounts[item.category] = (groupedCounts[item.category] ?: 0) + 1
+                  }
+
+                  val values = mutableListOf("SEMUA")
+                  val labels = mutableListOf("Semua Sub-Judul Kolom (${sheetFiltered.size} item)")
+
+                  for ((subTitle, count) in groupedCounts) {
+                      values.add(subTitle)
+                      labels.add("$subTitle ($count)")
+                  }
+
+                  subHeadingValues = values
+                  val spAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels).apply {
+                      setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+                  }
+                  binding.spinnerSubHeading.adapter = spAdapter
+                  val targetIdx = values.indexOf(selectedSubHeading).coerceAtLeast(0)
+                  binding.spinnerSubHeading.setSelection(targetIdx, false)
+              }
+
+              private fun showSubHeadingPickerDialog() {
+                  val sheetFiltered = filterBySheet(allProducts)
+                  val groupedCounts = linkedMapOf<String, Int>()
+                  for (item in sheetFiltered) {
+                      groupedCounts[item.category] = (groupedCounts[item.category] ?: 0) + 1
+                  }
+
+                  val values = mutableListOf("SEMUA")
+                  val labels = mutableListOf("Semua Sub-Judul Kolom (${sheetFiltered.size})")
+                  for ((subTitle, count) in groupedCounts) {
+                      values.add(subTitle)
+                      labels.add("$subTitle ($count)")
+                  }
+
+                  AlertDialog.Builder(this)
+                      .setTitle("Pilih Sub-Judul Kolom")
+                      .setItems(labels.toTypedArray()) { _, which ->
+                          selectedSubHeading = values[which]
+                          val idx = subHeadingValues.indexOf(selectedSubHeading).coerceAtLeast(0)
+                          binding.spinnerSubHeading.setSelection(idx)
+                          applyFilters()
+                      }
+                      .show()
+              }
+
+              private fun filterBySheet(source: List<ProductItem>): List<ProductItem> {
+                  return when (selectedSheetIndex) {
+                      1 -> source.filter { !it.sheetTarget.contains("DATA", ignoreCase = true) }
+                      2 -> source.filter { it.sheetTarget.contains("DATA", ignoreCase = true) }
+                      else -> source
+                  }
+              }
+
+              private fun applyFilters() {
+                  var list = filterBySheet(allProducts)
+                  if (selectedSubHeading != "SEMUA") {
+                      list = list.filter { it.category.equals(selectedSubHeading, ignoreCase = true) }
+                  }
+                  if (searchQuery.isNotEmpty()) {
+                      list = list.filter {
+                          it.code.contains(searchQuery, ignoreCase = true) ||
+                              it.description.contains(searchQuery, ignoreCase = true) ||
+                              it.category.contains(searchQuery, ignoreCase = true)
+                      }
+                  }
+                  adapter.submitList(list.toMutableList())
+                  binding.tvSubtitleInfo.text = "Sales: ${salesProfile.salesName} • Menampilkan ${list.size} produk"
+              }
+
+              private fun runDualExport(isPdf: Boolean) {
+                  val snapshot = allProducts.toList()
+                  val profileSnapshot = salesProfile
+                  val label = if (isPdf) "Membuat 2 file PDF (Depan & Belakang)..." else "Membuat 2 gambar JPG HD (Depan & Belakang)..."
+                  setBusy(true, label)
+
+                  executor.execute {
+                      try {
+                          excelManager.saveProductsCache(snapshot)
+                          val res = if (isPdf) {
+                              exporter.exportSeparatePdf(snapshot, profileSnapshot)
+                          } else {
+                              exporter.exportSeparateJpg(snapshot, profileSnapshot)
+                          }
+                          runOnUiThread {
+                              setBusy(false)
+                              showDualExportDoneDialog(res, if (isPdf) "application/pdf" else "image/jpeg")
+                          }
+                      } catch (e: Exception) {
+                          runOnUiThread {
+                              setBusy(false)
+                              Toast.makeText(this, "Gagal ekspor: ${e.message}", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                  }
+              }
+
+              private fun showDualExportDoneDialog(res: DualExportResult, mimeType: String) {
+                  val options = arrayOf(
+                      "Kirim / Buka File 1 (Depan: BEPS RELOAD)",
+                      "Kirim / Buka File 2 (Belakang: PAKET DATA)",
+                      "Bagikan 2 File Sekaligus (Depan & Belakang)"
+                  )
+                  AlertDialog.Builder(this)
+                      .setTitle("Ekspor Berhasil (2 File Terpisah)")
+                      .setMessage("1. ${res.frontFile.name}\n2. ${res.backFile.name}")
+                      .setItems(options) { _, which ->
+                          when (which) {
+                              0 -> shareSingleFile(res.frontFile, mimeType)
+                              1 -> shareSingleFile(res.backFile, mimeType)
+                              2 -> shareBothFiles(res.frontFile, res.backFile, mimeType)
+                          }
+                      }
+                      .setPositiveButton("Tutup", null)
+                      .show()
+              }
+
+              private fun shareSingleFile(file: File, mimeType: String) {
+                  val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+                  val intent = Intent(Intent.ACTION_SEND).apply {
+                      type = mimeType
+                      putExtra(Intent.EXTRA_STREAM, uri)
+                      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  }
+                  startActivity(Intent.createChooser(intent, "Bagikan ${file.name}"))
+              }
+
+              private fun shareBothFiles(frontFile: File, backFile: File, mimeType: String) {
+                  val uri1 = FileProvider.getUriForFile(this, "${packageName}.fileprovider", frontFile)
+                  val uri2 = FileProvider.getUriForFile(this, "${packageName}.fileprovider", backFile)
+                  val uris = arrayListOf(uri1, uri2)
+                  val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                      type = mimeType
+                      putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  }
+                  startActivity(Intent.createChooser(intent, "Bagikan Brosur Depan & Belakang"))
+              }
+
+              private fun exportUpdatedExcelAsync() {
+                  val snapshot = allProducts.toList()
+                  val profileSnapshot = salesProfile
+                  setBusy(true, "Menyimpan file .xlsx baru...")
+                  executor.execute {
+                      try {
+                          val assetName = excelManager.findRawExcelAssetName()
+                          val outDir = File(getExternalFilesDir(android.os.Environment.DIRECTORY_DOCUMENTS), "BrosurOnTheGo").apply { mkdirs() }
+                          val outFile = File(outDir, "UPDATE_BROSUR_${profileSnapshot.salesName}.xlsx")
+                          excelManager.exportUpdatedExcelFromRaw(assetName, outFile, profileSnapshot, snapshot)
+                          runOnUiThread {
+                              setBusy(false)
+                              shareSingleFile(outFile, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                          }
+                      } catch (e: Exception) {
+                          runOnUiThread {
+                              setBusy(false)
+                              Toast.makeText(this, "Gagal ekspor Excel: ${e.message}", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                  }
+              }
+
+              private fun showSalesProfileDialog() {
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 24, 48, 8)
+                  }
+                  val etName = EditText(this).apply {
+                      hint = "Nama Sales (contoh: RAMLI / YONO)"
+                      setText(salesProfile.salesName)
+                  }
+                  val etPhone = EditText(this).apply {
+                      hint = "Nomor Telp / WA"
+                      setText(salesProfile.salesPhone)
+                  }
+                  val cbWatermark = CheckBox(this).apply {
+                      text = "Tampilkan Watermark Kroscek di Bawah"
+                      isChecked = salesProfile.showWatermark
+                  }
+                  layout.addView(etName)
+                  layout.addView(etPhone)
+                  layout.addView(cbWatermark)
+
+                  AlertDialog.Builder(this)
+                      .setTitle("Identitas Sales di Brosur")
+                      .setView(layout)
+                      .setPositiveButton("Simpan") { _, _ ->
+                          salesProfile = salesProfile.copy(
+                              salesName = etName.text.toString().trim().ifEmpty { "RAMLI" },
+                              salesPhone = etPhone.text.toString().trim().ifEmpty { "0889-9422-5695" },
+                              showWatermark = cbWatermark.isChecked
+                          )
+                          excelManager.saveSalesProfile(salesProfile)
+                          applyFilters()
+                      }
+                      .setNegativeButton("Batal", null)
+                      .show()
+              }
+
+              private fun showGlobalMarkupDialog() {
+                  val input = EditText(this).apply {
+                      hint = "Contoh: 500 atau -500"
+                      inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("Markup Semua Produk (Rp)")
+                      .setView(input)
+                      .setPositiveButton("Terapkan") { _, _ ->
+                          val delta = input.text.toString().toLongOrNull() ?: 0L
+                          if (delta != 0L) {
+                              allProducts = allProducts.map {
+                                  it.copy(price = (it.price + delta).coerceAtLeast(0L))
+                              }.toMutableList()
+                              executor.execute { excelManager.saveProductsCache(allProducts) }
+                              applyFilters()
+                          }
+                      }
+                      .setNegativeButton("Batal", null)
+                      .show()
+              }
+
+              private fun setBusy(busy: Boolean, statusText: String = "") {
+                  binding.progressBar.visibility = if (busy) View.VISIBLE else View.GONE
+                  binding.btnExportJpg.isEnabled = !busy
+                  binding.btnExportPdf.isEnabled = !busy
+                  binding.btnSaveChanges.isEnabled = !busy
+                  if (busy && statusText.isNotEmpty()) {
+                      binding.tvSubtitleInfo.text = statusText
+                  }
+              }
+          }
+          EOF
+
+          # 5. SalesEditActivity disinkronkan agar tidak memanggil method lama yang sudah diganti
+          cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/ui/SalesEditActivity.kt
+          package com.mastiwul.brosursales.ui
+
+          import android.content.Intent
+          import android.os.Bundle
+          import androidx.appcompat.app.AppCompatActivity
+          import com.mastiwul.brosursales.MainActivity
+
+          class SalesEditActivity : AppCompatActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  startActivity(Intent(this, MainActivity::class.java))
+                  finish()
+              }
+          }
+          EOF
+
+          # 6. Sinkronkan AboutActivity & activity_about.xml
           cat << 'EOF' > app/src/main/res/layout/activity_about.xml
           <?xml version="1.0" encoding="utf-8"?>
           <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
@@ -1271,7 +2165,6 @@ jobs:
           </ScrollView>
           EOF
 
-          rm -f AboutActivity.kt
           cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/about/AboutActivity.kt
           package com.mastiwul.brosursales.about
 
@@ -1294,14 +2187,19 @@ jobs:
                   binding.tvOwner.text = "Developer / Owner: MasTiwul"
                   binding.tvVersion.text = "Versi: ${BuildConfig.VERSION_NAME} (Build #${BuildConfig.VERSION_CODE})"
                   binding.tvChangelog.text = """
-                      • Ekspor 2 Lembar A4 Portrait HD (300 DPI) persis tata letak Excel mentah:
-                        - Lembar 1: BEPS RELOAD (3 Kolom Pulsa Promo, Saldo Driver/E-Wallet, PPOB & Kontak Sales)
-                        - Lembar 2: PRODUK PAKET DATA BEPS (2 Kolom + Sidebar Warna Vertikal per Operator)
-                      • Ekspor PDF multi-halaman (2 halaman A4) & JPG otomatis tersimpan ke Galeri
+                      • Engine async + cache lokal instan (bebas lag / Not Responding)
+                      • Filter produk berdasarkan Sheet & Sub-Judul Kolom (Saldo Gojek Driver, Saldo DANA, Indosat Data 5G, dll)
+                      • Ekspor 2 file terpisah (Halaman Depan & Halaman Belakang) untuk format JPG maupun PDF
                   """.trimIndent()
               }
           }
           EOF
+
+          # 7. Pastikan FileProvider terdaftar di AndroidManifest.xml
+          MANIFEST="app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ] && ! grep -q "FileProvider" "$MANIFEST"; then
+            sed -i 's|</application>|        <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.fileprovider" android:exported="false" android:grantUriPermissions="true"><meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" /></provider>\n    </application>|' "$MANIFEST"
+          fi
 
       - name: Ensure gradlew wrapper exists
         run: |
