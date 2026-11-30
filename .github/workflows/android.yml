@@ -63,6 +63,8 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <string name="app_name">Brosur On The Go</string>
+              <string name="gdrive_renderer_url">https://script.google.com/macros/s/AKfycbyjxtrD_GEjTVIVpRGh8zCThy8YQ8XpAw_H3cPpnb1G9h-llYqVwu3DO7bDCm6Hl1Vw/exec</string>
+              <string name="gdrive_renderer_token">beps_7x9m_2026_k4p8_w2z5</string>
           </resources>
           EOF
 
@@ -138,7 +140,7 @@ jobs:
           }
           EOF
 
-      - name: Apply fast async engine, sub-heading filter & 2-file separate export
+      - name: Apply Google Drive renderer flow, sub-heading filter & 2-file separate export
         run: |
           mkdir -p app/src/main/java/com/mastiwul/brosursales/auth
           mkdir -p app/src/main/java/com/mastiwul/brosursales/about
@@ -153,11 +155,10 @@ jobs:
           [ -d res ] && cp -rn res/* app/src/main/res/
           rm -f AboutActivity.kt BrochureModels.kt app/src/main/java/com/mastiwul/brosursales/model/BrochureModels.kt
 
-          # Hapus duplikat BrochureExporter / ProductPriceAdapter di lokasi lain jika ada
           find app/src/main/java -type f -name "BrochureExporter.kt" ! -path "*/export/BrochureExporter.kt" -delete
           find app/src/main/java -type f -name "ProductPriceAdapter.kt" ! -path "*/ui/ProductPriceAdapter.kt" -delete
 
-          # 1. ExcelBrochureManager dengan Cache JSON instan + Klasifikasi Sub-Judul Kolom
+          # 1. ExcelBrochureManager: hanya mengubah value harga, keterangan, nama sales & nomor HP pada workbook .xlsx
           cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/excel/ExcelBrochureManager.kt
           package com.mastiwul.brosursales.excel
 
@@ -180,7 +181,7 @@ jobs:
 
               private val formatter = DataFormatter()
               private val productCodeRegex = Regex("^[A-Z]{1,6}[0-9]{1,5}[A-Z0-9]{0,4}$")
-              private val cacheFile = File(context.filesDir, "products_cache_v2.json")
+              private val cacheFile = File(context.filesDir, "products_cache_v3.json")
               private val profilePrefs = context.getSharedPreferences("brosur_sales_profile", Context.MODE_PRIVATE)
 
               fun loadSalesProfile(): SalesProfile {
@@ -220,10 +221,6 @@ jobs:
                   return localFile
               }
 
-              /**
-               * Membaca dari cache JSON lokal (< 20ms) agar UI tidak freeze.
-               * Hanya mem-parse Excel via Apache POI pada saat pertama kali atau saat reset.
-               */
               fun loadProductsFast(assetFileName: String = findRawExcelAssetName()): List<ProductItem> {
                   val cached = readFromCache()
                   if (cached.isNotEmpty()) return cached
@@ -480,8 +477,6 @@ jobs:
                           }
                       }
 
-                      workbook.creationHelper.createFormulaEvaluator().evaluateAll()
-
                       FileOutputStream(outputFile).use { out ->
                           workbook.write(out)
                           out.flush()
@@ -591,31 +586,31 @@ jobs:
           }
           EOF
 
-          # 2. BrochureExporter: Menghasilkan 2 FILE TERPISAH (Depan & Belakang) untuk JPG maupun PDF
+          # 2. BrochureExporter: Mengirim .xlsx ter-update ke endpoint Google Drive / Apps Script lalu mengunduh 2 file terpisah
           cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/export/BrochureExporter.kt
           package com.mastiwul.brosursales.export
 
           import android.content.ContentValues
           import android.content.Context
           import android.graphics.Bitmap
-          import android.graphics.Canvas
-          import android.graphics.Color
-          import android.graphics.Paint
-          import android.graphics.Rect
-          import android.graphics.RectF
-          import android.graphics.Typeface
-          import android.graphics.pdf.PdfDocument
+          import android.graphics.pdf.PdfRenderer
           import android.os.Build
           import android.os.Environment
+          import android.os.ParcelFileDescriptor
           import android.provider.MediaStore
-          import android.text.TextPaint
-          import android.text.TextUtils
+          import android.util.Base64
+          import com.mastiwul.brosursales.R
+          import com.mastiwul.brosursales.excel.ExcelBrochureManager
           import com.mastiwul.brosursales.model.ProductItem
           import com.mastiwul.brosursales.model.SalesProfile
+          import org.json.JSONObject
+          import java.io.BufferedReader
           import java.io.File
           import java.io.FileOutputStream
-          import java.text.DecimalFormat
-          import java.text.DecimalFormatSymbols
+          import java.io.InputStreamReader
+          import java.io.OutputStreamWriter
+          import java.net.HttpURLConnection
+          import java.net.URL
           import java.text.SimpleDateFormat
           import java.util.Date
           import java.util.Locale
@@ -625,74 +620,96 @@ jobs:
               val backFile: File
           )
 
-          class BrochureExporter(private val context: Context) {
+          class BrochureExporter(
+              private val context: Context,
+              private val excelManager: ExcelBrochureManager = ExcelBrochureManager(context)
+          ) {
 
-              private val rupiahFormat = DecimalFormat("#,###", DecimalFormatSymbols(Locale("id", "ID")).apply {
-                  groupingSeparator = '.'
-              })
+              fun exportSeparatePdfViaDrive(products: List<ProductItem>, profile: SalesProfile): DualExportResult {
+                  val endpointUrl = context.getString(R.string.gdrive_renderer_url).trim()
+                  val token = context.getString(R.string.gdrive_renderer_token).trim()
 
-              private fun formatPrice(price: Long): String = rupiahFormat.format(price)
+                  require(endpointUrl.startsWith("https://") && !endpointUrl.contains("GANTI_DENGAN")) {
+                      "URL Google Drive / Apps Script belum diisi di strings.xml"
+                  }
 
-              /**
-               * Mengekspor 2 file JPG A4 Portrait terpisah (Halaman Depan & Halaman Belakang)
-               */
-              fun exportSeparateJpg(products: List<ProductItem>, profile: SalesProfile): DualExportResult {
+                  val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+                  val safeName = profile.salesName.replace(Regex("[^A-Za-z0-9_-]"), "_")
+                  val tempXlsx = File(context.cacheDir, "render_temp_${stamp}.xlsx")
+                  val rawAssetName = excelManager.findRawExcelAssetName()
+
+                  excelManager.exportUpdatedExcelFromRaw(rawAssetName, tempXlsx, profile, products)
+                  val base64Xlsx = Base64.encodeToString(tempXlsx.readBytes(), Base64.NO_WRAP)
+                  tempXlsx.delete()
+
+                  val payload = JSONObject().apply {
+                      put("token", token)
+                      put("xlsxBase64", base64Xlsx)
+                      put("salesName", safeName)
+                      put("salesPhone", profile.salesPhone)
+                      put("filePrefix", "BROSUR_BEPS")
+                  }.toString()
+
+                  val responseJson = postJson(endpointUrl, payload)
+                  val json = JSONObject(responseJson)
+                  if (!json.optBoolean("ok", false)) {
+                      throw IllegalStateException(json.optString("error", "Gagal render di Google Drive"))
+                  }
+
+                  val outDir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS), "BrosurOnTheGo").apply { mkdirs() }
+                  val frontName = json.optString("frontFileName", "1_DEPAN_MODEL1_${safeName}_${stamp}.pdf")
+                  val backName = json.optString("backFileName", "2_BELAKANG_DATA_${safeName}_${stamp}.pdf")
+
+                  val frontPdf = File(outDir, frontName).apply {
+                      writeBytes(Base64.decode(json.getString("frontPdfBase64"), Base64.DEFAULT))
+                  }
+                  val backPdf = File(outDir, backName).apply {
+                      writeBytes(Base64.decode(json.getString("backPdfBase64"), Base64.DEFAULT))
+                  }
+
+                  return DualExportResult(frontFile = frontPdf, backFile = backPdf)
+              }
+
+              fun exportSeparateJpgViaDrive(products: List<ProductItem>, profile: SalesProfile): DualExportResult {
+                  val pdfPair = exportSeparatePdfViaDrive(products, profile)
                   val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
                   val safeName = profile.salesName.replace(Regex("[^A-Za-z0-9_-]"), "_")
                   val outDir = File(context.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "BrosurOnTheGo").apply { mkdirs() }
 
-                  val name1 = "1_DEPAN_BEPS_RELOAD_${safeName}_${stamp}.jpg"
-                  val file1 = File(outDir, name1)
-                  val bmp1 = renderPage1BepsReload(products, profile)
-                  FileOutputStream(file1).use { bmp1.compress(Bitmap.CompressFormat.JPEG, 92, it) }
-                  saveBitmapToGallery(bmp1, name1)
-                  bmp1.recycle()
+                  val frontJpgName = "1_DEPAN_MODEL1_${safeName}_${stamp}.jpg"
+                  val backJpgName = "2_BELAKANG_DATA_${safeName}_${stamp}.jpg"
 
-                  val name2 = "2_BELAKANG_PAKET_DATA_${safeName}_${stamp}.jpg"
-                  val file2 = File(outDir, name2)
-                  val bmp2 = renderPage2PaketData(products, profile)
-                  FileOutputStream(file2).use { bmp2.compress(Bitmap.CompressFormat.JPEG, 92, it) }
-                  saveBitmapToGallery(bmp2, name2)
-                  bmp2.recycle()
+                  val frontJpg = File(outDir, frontJpgName)
+                  renderFirstPagePdfToJpg(pdfPair.frontFile, frontJpg)
+                  saveJpgToGallery(frontJpg, frontJpgName)
 
-                  return DualExportResult(frontFile = file1, backFile = file2)
+                  val backJpg = File(outDir, backJpgName)
+                  renderFirstPagePdfToJpg(pdfPair.backFile, backJpg)
+                  saveJpgToGallery(backJpg, backJpgName)
+
+                  return DualExportResult(frontFile = frontJpg, backFile = backJpg)
               }
 
-              /**
-               * Mengekspor 2 file PDF A4 Portrait terpisah (1_DEPAN...pdf & 2_BELAKANG...pdf)
-               */
-              fun exportSeparatePdf(products: List<ProductItem>, profile: SalesProfile): DualExportResult {
-                  val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-                  val safeName = profile.salesName.replace(Regex("[^A-Za-z0-9_-]"), "_")
-                  val outDir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS), "BrosurOnTheGo").apply { mkdirs() }
-                  val drawPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-
-                  // File PDF 1: Halaman Depan (Sheet MODEL1)
-                  val file1 = File(outDir, "1_DEPAN_BEPS_RELOAD_${safeName}_${stamp}.pdf")
-                  val bmp1 = renderPage1BepsReload(products, profile)
-                  val pdf1 = PdfDocument()
-                  val page1 = pdf1.startPage(PdfDocument.PageInfo.Builder(595, 842, 1).create())
-                  page1.canvas.drawBitmap(bmp1, null, Rect(0, 0, 595, 842), drawPaint)
-                  pdf1.finishPage(page1)
-                  FileOutputStream(file1).use { pdf1.writeTo(it) }
-                  pdf1.close()
-                  bmp1.recycle()
-
-                  // File PDF 2: Halaman Belakang (Sheet DATA)
-                  val file2 = File(outDir, "2_BELAKANG_PAKET_DATA_${safeName}_${stamp}.pdf")
-                  val bmp2 = renderPage2PaketData(products, profile)
-                  val pdf2 = PdfDocument()
-                  val page2 = pdf2.startPage(PdfDocument.PageInfo.Builder(595, 842, 1).create())
-                  page2.canvas.drawBitmap(bmp2, null, Rect(0, 0, 595, 842), drawPaint)
-                  pdf2.finishPage(page2)
-                  FileOutputStream(file2).use { pdf2.writeTo(it) }
-                  pdf2.close()
-                  bmp2.recycle()
-
-                  return DualExportResult(frontFile = file1, backFile = file2)
+              private fun renderFirstPagePdfToJpg(pdfFile: File, outJpg: File) {
+                  val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                  val renderer = PdfRenderer(pfd)
+                  val page = renderer.openPage(0)
+                  val scale = 2.5f
+                  val width = (page.width * scale).toInt().coerceAtLeast(1200)
+                  val height = (page.height * scale).toInt().coerceAtLeast(1697)
+                  val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                  bitmap.eraseColor(android.graphics.Color.WHITE)
+                  page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                  FileOutputStream(outJpg).use { out ->
+                      bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                  }
+                  bitmap.recycle()
+                  page.close()
+                  renderer.close()
+                  pfd.close()
               }
 
-              private fun saveBitmapToGallery(bitmap: Bitmap, displayName: String) {
+              private fun saveJpgToGallery(jpgFile: File, displayName: String) {
                   try {
                       val values = ContentValues().apply {
                           put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
@@ -705,7 +722,7 @@ jobs:
                       val resolver = context.contentResolver
                       val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
                       resolver.openOutputStream(uri)?.use { out ->
-                          bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                          out.write(jpgFile.readBytes())
                       }
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                           values.clear()
@@ -716,540 +733,32 @@ jobs:
                   }
               }
 
-              // =========================================================================
-              // HALAMAN 1 (DEPAN): BEPS RELOAD (3 KOLOM A4 PORTRAIT - SHEET MODEL1)
-              // =========================================================================
-              private fun renderPage1BepsReload(products: List<ProductItem>, profile: SalesProfile): Bitmap {
-                  val W = 2480
-                  val H = 3508
-                  val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.RGB_565)
-                  val canvas = Canvas(bmp)
-                  canvas.drawColor(Color.WHITE)
-
-                  val margin = 44f
-                  val dateStr = SimpleDateFormat("dd-MMM-yyyy", Locale("id", "ID")).format(Date())
-                  val modelItems = products.filter { !it.sheetTarget.contains("DATA", ignoreCase = true) }
-
-                  val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                      color = Color.BLACK
-                      style = Paint.Style.STROKE
-                      strokeWidth = 2.2f
-                  }
-                  val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-                  val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
-
-                  val headerTop = margin
-                  val headerH = 175f
-
-                  textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD_ITALIC)
-                  textPaint.textSize = 84f
-                  textPaint.color = Color.parseColor("#0D2B52")
-                  canvas.drawText("BEPS", margin + 12f, headerTop + 95f, textPaint)
-                  fillPaint.color = Color.parseColor("#D32F2F")
-                  canvas.drawRect(margin + 12f, headerTop + 108f, margin + 275f, headerTop + 120f, fillPaint)
-
-                  textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                  textPaint.textSize = 72f
-                  textPaint.color = Color.BLACK
-                  val titleStr = "BEPS RELOAD"
-                  canvas.drawText(titleStr, (W - textPaint.measureText(titleStr)) / 2f, headerTop + 76f, textPaint)
-
-                  val addrBox = RectF(520f, headerTop + 94f, W - 520f, headerTop + 144f)
-                  canvas.drawRect(addrBox, borderPaint)
-                  textPaint.textSize = 27f
-                  val addrStr = "JL WR SUPRATMAN NO 10 KAMPUNG UTAN CIPUTAT TIMUR"
-                  canvas.drawText(addrStr, addrBox.centerX() - textPaint.measureText(addrStr) / 2f, addrBox.centerY() + 10f, textPaint)
-
-                  val badgeBox = RectF(W - margin - 380f, headerTop + 14f, W - margin, headerTop + 146f)
-                  canvas.drawRect(badgeBox, borderPaint)
-                  textPaint.textSize = 26f
-                  val s1 = "Transaksi Non STOP"
-                  canvas.drawText(s1, badgeBox.centerX() - textPaint.measureText(s1) / 2f, badgeBox.top + 38f, textPaint)
-                  fillPaint.color = Color.BLACK
-                  canvas.drawRect(badgeBox.left, badgeBox.top + 52f, badgeBox.right, badgeBox.bottom, fillPaint)
-                  textPaint.color = Color.WHITE
-                  textPaint.textSize = 48f
-                  val s2 = "24 JAM"
-                  canvas.drawText(s2, badgeBox.centerX() - textPaint.measureText(s2) / 2f, badgeBox.top + 108f, textPaint)
-
-                  val gridTop = headerTop + headerH + 12f
-                  val footerH = 42f
-                  val gridBottom = H - margin - footerH
-                  val colGap = 16f
-                  val colW = (W - 2 * margin - 2 * colGap) / 3f
-
-                  data class BoxBlock(
-                      val title: String,
-                      val headerColor: Int,
-                      val badgeLabel: String,
-                      val badgeBg: Int,
-                      val badgeFg: Int,
-                      val items: List<ProductItem>,
-                      val groupBySubCat: Boolean = false
-                  )
-
-                  fun itemsOf(op: String) = modelItems.filter { it.operator.equals(op, ignoreCase = true) }
-
-                  val col1Blocks = listOf(
-                      BoxBlock("PULSA PROMO !!!", Color.parseColor("#D32F2F"), "", Color.WHITE, Color.BLACK, itemsOf("PULSA PROMO"), groupBySubCat = true),
-                      BoxBlock("SALDO GRAB DRIVER", Color.BLACK, "Grab\ndriver", Color.parseColor("#00B14F"), Color.WHITE, itemsOf("SALDO GRAB DRIVER")),
-                      BoxBlock("SALDO MAXIM CUSTOMER", Color.BLACK, "maxim", Color.parseColor("#FFCC00"), Color.BLACK, itemsOf("SALDO MAXIM CUSTOMER")),
-                      BoxBlock("SALDO MAXIM DRIVER", Color.BLACK, "maxim\ndriver", Color.parseColor("#FFCC00"), Color.BLACK, itemsOf("SALDO MAXIM DRIVER")),
-                      BoxBlock("PULSA REGULER", Color.BLACK, "Telkomsel", Color.parseColor("#D32F2F"), Color.WHITE, itemsOf("PULSA REGULER TSEL PROMO")),
-                      BoxBlock("PAKET TELP TELKOMSEL", Color.BLACK, "PAKET TELP\nALL OPR", Color.parseColor("#1E293B"), Color.WHITE, itemsOf("PAKET TELP TELKOMSEL"))
-                  )
-
-                  val col2Blocks = listOf(
-                      BoxBlock("SALDO GOJEK DRIVER", Color.BLACK, "driver", Color.parseColor("#00AA13"), Color.WHITE, itemsOf("SALDO GOJEK DRIVER")),
-                      BoxBlock("SALDO GOPAY CUSTOMER", Color.BLACK, "gojek", Color.parseColor("#00AA13"), Color.WHITE, itemsOf("SALDO GOPAY CUSTOMER")),
-                      BoxBlock("SALDO OVO", Color.BLACK, "OVO", Color.parseColor("#4C2A86"), Color.WHITE, itemsOf("SALDO OVO")),
-                      BoxBlock("PULSA REGULER", Color.BLACK, "Telkomsel", Color.parseColor("#B91C1C"), Color.WHITE, itemsOf("PULSA REGULER TSEL")),
-                      BoxBlock("PULSA REGULER XL / AXIS", Color.BLACK, "XL / AXIS", Color.parseColor("#00529B"), Color.WHITE, itemsOf("PULSA REGULER XL/AXIS")),
-                      BoxBlock("TOKEN PLN", Color.BLACK, "PLN", Color.parseColor("#FACC15"), Color.parseColor("#0D2B52"), itemsOf("PULSA REGULER PLN")),
-                      BoxBlock("PAKET TELP INDOSAT", Color.BLACK, "PAKET TELP\nISAT", Color.parseColor("#FFD600"), Color.BLACK, itemsOf("PAKET TELP INDOSAT"))
-                  )
-
-                  val col3Blocks = listOf(
-                      BoxBlock("SALDO SHOPEEPAY", Color.BLACK, "SPay", Color.parseColor("#EE4D2D"), Color.WHITE, itemsOf("SALDO SHOPEEPAY")),
-                      BoxBlock("SALDO DANA", Color.BLACK, "DANA", Color.parseColor("#118EEA"), Color.WHITE, itemsOf("SALDO DANA")),
-                      BoxBlock("PULSA REGULER INDOSAT", Color.BLACK, "indosat\nooredoo", Color.parseColor("#FFD600"), Color.BLACK, itemsOf("PULSA REGULER INDOSAT")),
-                      BoxBlock("PULSA REGULER SMARTFREN", Color.BLACK, "smartfren\n4G", Color.parseColor("#D81B60"), Color.WHITE, itemsOf("PULSA REGULER SMARTFREN")),
-                      BoxBlock("PAKET TELP XL", Color.BLACK, "XL", Color.parseColor("#00529B"), Color.WHITE, itemsOf("PAKET TELP XL"))
-                  )
-
-                  fun drawProductColumn(colIndex: Int, blocks: List<BoxBlock>, extraBottomHeight: Float) {
-                      val xLeft = margin + colIndex * (colW + colGap)
-                      val totalRows = blocks.sumOf { maxOf(it.items.size, 1) }
-                      val headersOverhead = blocks.size * 72f + (blocks.size - 1) * 10f
-                      val availForRows = (gridBottom - gridTop - extraBottomHeight - headersOverhead).coerceAtLeast(400f)
-                      val rowH = (availForRows / totalRows.coerceAtLeast(1)).coerceIn(26f, 44f)
-
-                      var curY = gridTop
-                      val oprColW = colW * 0.34f
-                      val codeColW = colW * 0.33f
-                      val priceColW = colW - oprColW - codeColW
-
-                      for (blk in blocks) {
-                          val rowsCount = maxOf(blk.items.size, 1)
-                          val titleH = 38f
-                          val subHeaderH = 34f
-                          val bodyH = rowsCount * rowH
-
-                          fillPaint.color = blk.headerColor
-                          canvas.drawRect(xLeft, curY, xLeft + colW, curY + titleH, fillPaint)
-                          canvas.drawRect(xLeft, curY, xLeft + colW, curY + titleH, borderPaint)
-                          textPaint.color = Color.WHITE
-                          textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                          textPaint.textSize = 24f
-                          canvas.drawText(blk.title, xLeft + (colW - textPaint.measureText(blk.title)) / 2f, curY + 27f, textPaint)
-                          curY += titleH
-
-                          fillPaint.color = Color.parseColor("#E2E8F0")
-                          canvas.drawRect(xLeft, curY, xLeft + colW, curY + subHeaderH, fillPaint)
-                          canvas.drawRect(xLeft, curY, xLeft + oprColW, curY + subHeaderH, borderPaint)
-                          canvas.drawRect(xLeft + oprColW, curY, xLeft + oprColW + codeColW, curY + subHeaderH, borderPaint)
-                          canvas.drawRect(xLeft + oprColW + codeColW, curY, xLeft + colW, curY + subHeaderH, borderPaint)
-
-                          textPaint.color = Color.BLACK
-                          textPaint.textSize = 20f
-                          canvas.drawText("OPERATOR", xLeft + (oprColW - textPaint.measureText("OPERATOR")) / 2f, curY + 24f, textPaint)
-                          canvas.drawText("KODE", xLeft + oprColW + (codeColW - textPaint.measureText("KODE")) / 2f, curY + 24f, textPaint)
-                          canvas.drawText("HARGA", xLeft + oprColW + codeColW + (priceColW - textPaint.measureText("HARGA")) / 2f, curY + 24f, textPaint)
-                          curY += subHeaderH
-
-                          val bodyTop = curY
-                          val fontSize = (rowH * 0.64f).coerceIn(18f, 25f)
-
-                          if (blk.items.isEmpty()) {
-                              canvas.drawRect(xLeft, bodyTop, xLeft + colW, bodyTop + bodyH, borderPaint)
-                              curY += bodyH + 10f
-                              continue
-                          }
-
-                          if (blk.groupBySubCat) {
-                              var idx = 0
-                              while (idx < blk.items.size) {
-                                  val subCat = blk.items[idx].category
-                                  var endIdx = idx
-                                  while (endIdx + 1 < blk.items.size && blk.items[endIdx + 1].category == subCat) {
-                                      endIdx++
-                                  }
-                                  val groupSpanH = (endIdx - idx + 1) * rowH
-                                  val groupTop = bodyTop + idx * rowH
-                                  canvas.drawRect(xLeft, groupTop, xLeft + oprColW, groupTop + groupSpanH, borderPaint)
-                                  textPaint.color = Color.parseColor("#B91C1C")
-                                  textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                                  textPaint.textSize = fontSize
-                                  val shortOpr = subCat.removePrefix("PULSA PROMO - ")
-                                  canvas.drawText(shortOpr, xLeft + (oprColW - textPaint.measureText(shortOpr)) / 2f, groupTop + groupSpanH / 2f + fontSize * 0.35f, textPaint)
-                                  idx = endIdx + 1
-                              }
-                          } else {
-                              val pad = 8f
-                              val badgeRect = RectF(xLeft + pad, bodyTop + pad, xLeft + oprColW - pad, bodyTop + bodyH - pad)
-                              canvas.drawRect(xLeft, bodyTop, xLeft + oprColW, bodyTop + bodyH, borderPaint)
-                              fillPaint.color = blk.badgeBg
-                              canvas.drawRoundRect(badgeRect, 12f, 12f, fillPaint)
-                              textPaint.color = blk.badgeFg
-                              textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                              val lines = blk.badgeLabel.split("\n")
-                              val badgeFont = (oprColW * 0.16f).coerceIn(20f, 34f)
-                              textPaint.textSize = badgeFont
-                              val startTextY = badgeRect.centerY() - ((lines.size - 1) * badgeFont * 0.55f) + badgeFont * 0.35f
-                              lines.forEachIndexed { lIdx, line ->
-                                  canvas.drawText(line, badgeRect.centerX() - textPaint.measureText(line) / 2f, startTextY + lIdx * badgeFont * 1.15f, textPaint)
-                              }
-                          }
-
-                          blk.items.forEachIndexed { i, item ->
-                              val rTop = bodyTop + i * rowH
-                              val rBot = rTop + rowH
-                              canvas.drawRect(xLeft + oprColW, rTop, xLeft + oprColW + codeColW, rBot, borderPaint)
-                              canvas.drawRect(xLeft + oprColW + codeColW, rTop, xLeft + colW, rBot, borderPaint)
-
-                              textPaint.color = Color.BLACK
-                              textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                              textPaint.textSize = fontSize
-                              val codeStr = item.code
-                              canvas.drawText(codeStr, xLeft + oprColW + (codeColW - textPaint.measureText(codeStr)) / 2f, rTop + rowH * 0.72f, textPaint)
-
-                              val pStr = formatPrice(item.price)
-                              canvas.drawText(pStr, xLeft + colW - 14f - textPaint.measureText(pStr), rTop + rowH * 0.72f, textPaint)
-                          }
-
-                          curY = bodyTop + bodyH + 10f
+              private fun postJson(targetUrl: String, jsonBody: String): String {
+                  var conn: HttpURLConnection? = null
+                  return try {
+                      val url = URL(targetUrl)
+                      conn = (url.openConnection() as HttpURLConnection).apply {
+                          requestMethod = "POST"
+                          connectTimeout = 30000
+                          readTimeout = 60000
+                          doOutput = true
+                          instanceFollowRedirects = true
+                          setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                       }
-
-                      val boxTop = curY
-                      val boxBot = gridBottom
-                      if (boxBot - boxTop > 120f) {
-                          when (colIndex) {
-                              0 -> {
-                                  fillPaint.color = Color.BLACK
-                                  canvas.drawRect(xLeft, boxTop, xLeft + colW, boxTop + 36f, fillPaint)
-                                  textPaint.color = Color.WHITE
-                                  textPaint.textSize = 22f
-                                  canvas.drawText("CARA TRANSAKSI", xLeft + (colW - textPaint.measureText("CARA TRANSAKSI")) / 2f, boxTop + 26f, textPaint)
-
-                                  val rows = listOf(
-                                      "CEK SALDO" to "SAL",
-                                      "ISI PULSA" to "NOMINAL.TUJUAN.PIN",
-                                      "CONTOH" to "10.085319949995.1234",
-                                      "ISI PULSA 2X" to "NOMINAL.2.TUJUAN.PIN",
-                                      "CEK STATUS" to "CEK.nomortujuan"
-                                  )
-                                  val rStep = (boxBot - boxTop - 36f) / rows.size
-                                  rows.forEachIndexed { idx, (k, v) ->
-                                      val y0 = boxTop + 36f + idx * rStep
-                                      canvas.drawRect(xLeft, y0, xLeft + colW * 0.36f, y0 + rStep, borderPaint)
-                                      canvas.drawRect(xLeft + colW * 0.36f, y0, xLeft + colW, y0 + rStep, borderPaint)
-                                      textPaint.color = Color.BLACK
-                                      textPaint.textSize = 18f
-                                      canvas.drawText(k, xLeft + 8f, y0 + rStep * 0.68f, textPaint)
-                                      canvas.drawText(v, xLeft + colW * 0.36f + 8f, y0 + rStep * 0.68f, textPaint)
-                                  }
-                              }
-                              1 -> {
-                                  fillPaint.color = Color.BLACK
-                                  canvas.drawRect(xLeft, boxTop, xLeft + colW, boxTop + 36f, fillPaint)
-                                  textPaint.color = Color.WHITE
-                                  textPaint.textSize = 22f
-                                  canvas.drawText("CUSTOMER SERVICE", xLeft + (colW - textPaint.measureText("CUSTOMER SERVICE")) / 2f, boxTop + 26f, textPaint)
-
-                                  val midY = boxTop + (boxBot - boxTop) * 0.56f
-                                  canvas.drawRect(xLeft, boxTop + 36f, xLeft + colW, midY, borderPaint)
-                                  textPaint.color = Color.BLACK
-                                  textPaint.textSize = 24f
-                                  val l1 = "Telp / WA"
-                                  canvas.drawText(l1, xLeft + (colW - textPaint.measureText(l1)) / 2f, boxTop + 72f, textPaint)
-                                  textPaint.textSize = 36f
-                                  val csPhone = if (profile.salesPhone.isNotBlank()) profile.salesPhone else "085813141516"
-                                  canvas.drawText(csPhone, xLeft + (colW - textPaint.measureText(csPhone)) / 2f, boxTop + 118f, textPaint)
-
-                                  fillPaint.color = Color.BLACK
-                                  canvas.drawRect(xLeft, midY, xLeft + colW, midY + 34f, fillPaint)
-                                  textPaint.color = Color.WHITE
-                                  textPaint.textSize = 21f
-                                  canvas.drawText("ONLINE CENTER", xLeft + (colW - textPaint.measureText("ONLINE CENTER")) / 2f, midY + 24f, textPaint)
-                                  canvas.drawRect(xLeft, midY + 34f, xLeft + colW, boxBot, borderPaint)
-                                  textPaint.color = Color.BLACK
-                                  textPaint.textSize = 22f
-                                  val wa1 = "WA CENTER : 085 7171 92021"
-                                  canvas.drawText(wa1, xLeft + (colW - textPaint.measureText(wa1)) / 2f, midY + 72f, textPaint)
-                              }
-                              2 -> {
-                                  fillPaint.color = Color.BLACK
-                                  canvas.drawRect(xLeft, boxTop, xLeft + colW, boxTop + 36f, fillPaint)
-                                  textPaint.color = Color.WHITE
-                                  textPaint.textSize = 22f
-                                  canvas.drawText("BAYAR TAGIHAN & INFO LANJUT", xLeft + (colW - textPaint.measureText("BAYAR TAGIHAN & INFO LANJUT")) / 2f, boxTop + 26f, textPaint)
-
-                                  val ppobList = listOf(
-                                      Triple("LISTRIK", "CPJN", "BPJN"),
-                                      Triple("BPJS", "CBPJS", "BBPJS"),
-                                      Triple("PDAM", "CPLJY", "BPLJY"),
-                                      Triple("TELKOM", "CTEL", "BTEL"),
-                                      Triple("HALO", "CHALO", "BHALO")
-                                  )
-                                  val hubH = 118f
-                                  val ppobH = (boxBot - boxTop - 36f - hubH).coerceAtLeast(110f)
-                                  val pStep = ppobH / ppobList.size
-                                  ppobList.forEachIndexed { idx, (n, c, b) ->
-                                      val y0 = boxTop + 36f + idx * pStep
-                                      canvas.drawRect(xLeft, y0, xLeft + colW * 0.44f, y0 + pStep, borderPaint)
-                                      canvas.drawRect(xLeft + colW * 0.44f, y0, xLeft + colW * 0.72f, y0 + pStep, borderPaint)
-                                      canvas.drawRect(xLeft + colW * 0.72f, y0, xLeft + colW, y0 + pStep, borderPaint)
-                                      textPaint.color = Color.BLACK
-                                      textPaint.textSize = 18f
-                                      canvas.drawText(n, xLeft + 8f, y0 + pStep * 0.70f, textPaint)
-                                      canvas.drawText(c, xLeft + colW * 0.44f + 8f, y0 + pStep * 0.70f, textPaint)
-                                      canvas.drawText(b, xLeft + colW * 0.72f + 8f, y0 + pStep * 0.70f, textPaint)
-                                  }
-
-                                  val hubTop = boxBot - hubH
-                                  fillPaint.color = Color.BLACK
-                                  canvas.drawRect(xLeft, hubTop, xLeft + colW, hubTop + 32f, fillPaint)
-                                  textPaint.color = Color.WHITE
-                                  textPaint.textSize = 20f
-                                  canvas.drawText("INFORMASI LEBIH LANJUT", xLeft + (colW - textPaint.measureText("INFORMASI LEBIH LANJUT")) / 2f, hubTop + 23f, textPaint)
-
-                                  canvas.drawRect(xLeft, hubTop + 32f, xLeft + colW, boxBot, borderPaint)
-                                  textPaint.color = Color.BLACK
-                                  textPaint.textSize = 26f
-                                  val sName = "HUB : ${profile.salesName.uppercase()}"
-                                  canvas.drawText(sName, xLeft + (colW - textPaint.measureText(sName)) / 2f, hubTop + 66f, textPaint)
-                                  textPaint.textSize = 31f
-                                  canvas.drawText(profile.salesPhone, xLeft + (colW - textPaint.measureText(profile.salesPhone)) / 2f, hubTop + 104f, textPaint)
-                              }
-                          }
+                      OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                          writer.write(jsonBody)
+                          writer.flush()
                       }
+                      val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+                      BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+                  } finally {
+                      conn?.disconnect()
                   }
-
-                  drawProductColumn(0, col1Blocks, 230f)
-                  drawProductColumn(1, col2Blocks, 230f)
-                  drawProductColumn(2, col3Blocks, 320f)
-
-                  if (profile.showWatermark) {
-                      textPaint.color = Color.parseColor("#64748B")
-                      textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.ITALIC)
-                      textPaint.textSize = 21f
-                      val wm = profile.buildWatermarkText(dateStr)
-                      canvas.drawText(wm, W - margin - textPaint.measureText(wm), H - margin + 24f, textPaint)
-                  }
-
-                  return bmp
-              }
-
-              // =========================================================================
-              // HALAMAN 2 (BELAKANG): PRODUK PAKET DATA BEPS (2 KOLOM + SIDEBAR WARNA)
-              // =========================================================================
-              private fun renderPage2PaketData(products: List<ProductItem>, profile: SalesProfile): Bitmap {
-                  val W = 2480
-                  val H = 3508
-                  val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.RGB_565)
-                  val canvas = Canvas(bmp)
-                  canvas.drawColor(Color.WHITE)
-
-                  val margin = 44f
-                  val dateStr = SimpleDateFormat("dd-MMM-yyyy", Locale("id", "ID")).format(Date())
-                  val dataItems = products.filter { it.sheetTarget.contains("DATA", ignoreCase = true) }
-
-                  val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                      color = Color.BLACK
-                      style = Paint.Style.STROKE
-                      strokeWidth = 2.2f
-                  }
-                  val thickDividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                      color = Color.BLACK
-                      style = Paint.Style.STROKE
-                      strokeWidth = 6f
-                  }
-                  val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-                  val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
-
-                  val headerTop = margin
-                  val headerH = 92f
-                  fillPaint.color = Color.BLACK
-                  canvas.drawRect(margin, headerTop, W - margin, headerTop + headerH, fillPaint)
-
-                  textPaint.color = Color.WHITE
-                  textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                  textPaint.textSize = 46f
-                  canvas.drawText("PRODUK PAKET DATA BEPS", margin + 28f, headerTop + 62f, textPaint)
-
-                  val csBox = RectF(W - margin - 690f, headerTop + 14f, W - margin - 16f, headerTop + headerH - 14f)
-                  fillPaint.color = Color.WHITE
-                  canvas.drawRect(csBox, fillPaint)
-                  textPaint.color = Color.BLACK
-                  textPaint.textSize = 26f
-                  val csStr = "HUB : ${profile.salesName.uppercase()} (${profile.salesPhone})"
-                  canvas.drawText(csStr, csBox.centerX() - textPaint.measureText(csStr) / 2f, csBox.centerY() + 9f, textPaint)
-
-                  data class SubGroupSpec(val subTitle: String, val items: List<ProductItem>)
-                  data class OperatorGroupSpec(
-                      val operatorLabel: String,
-                      val sidebarBg: Int,
-                      val sidebarFg: Int,
-                      val subGroups: List<SubGroupSpec>
-                  )
-
-                  fun buildOperatorSpec(opName: String, bg: Int, fg: Int, orderedSubTitles: List<String>): OperatorGroupSpec {
-                      val opItems = dataItems.filter { it.operator.equals(opName, ignoreCase = true) }
-                      val subs = orderedSubTitles.map { st ->
-                          SubGroupSpec(st, opItems.filter { it.category.equals(st, ignoreCase = true) })
-                      }.filter { it.items.isNotEmpty() }
-                      return OperatorGroupSpec(opName, bg, fg, subs)
-                  }
-
-                  val leftOperators = listOf(
-                      buildOperatorSpec(
-                          "INDOSAT OOREDOO", Color.parseColor("#FFD600"), Color.BLACK,
-                          listOf("INDOSAT FREEDOM UNLIMITED", "INDOSAT FREEDOM HARIAN AREA JABO", "INDOSAT FREEDOM INTERNET", "INDOSAT DATA 5G *NEW!!")
-                      ),
-                      buildOperatorSpec(
-                          "XL DATA", Color.parseColor("#00529B"), Color.WHITE,
-                          listOf("XL BULANAN (XTRA COMBO)", "XL FLEX MAX", "XL FLEX MINI")
-                      ),
-                      buildOperatorSpec(
-                          "AXIS DATA", Color.parseColor("#6A1B9A"), Color.WHITE,
-                          listOf("AXIS DATA AIGO MINI", "AXIS DATA BULANAN *NEW!!")
-                      )
-                  )
-
-                  val rightOperators = listOf(
-                      buildOperatorSpec(
-                          "TELKOMSEL", Color.parseColor("#D32F2F"), Color.WHITE,
-                          listOf("PAKET DATA JABO TELKOMSEL", "TELKOMSEL BULANAN JABO", "TELKOMSEL MINGGUAN JABO", "TELKOMSEL HARIAN JABO", "TELKOMSEL FLASH NASIONAL", "PAKET DATA BY.U *NEW!!")
-                      ),
-                      buildOperatorSpec(
-                          "TRI DATA", Color.parseColor("#1A237E"), Color.WHITE,
-                          listOf("TRI BULANAN (AON)", "TRI DATA HARIAN *NEW!!", "TRI BULANAN (HAPPY)", "TRI HAPPY 5G *NEW!!")
-                      ),
-                      buildOperatorSpec(
-                          "SMARTFREN", Color.parseColor("#D81B60"), Color.WHITE,
-                          listOf("SMART DATA HARIAN", "SMART DATA NONSTOP", "SMART DATA UNLIMITED")
-                      )
-                  )
-
-                  val tableTop = headerTop + headerH + 10f
-                  val footerH = 44f
-                  val tableBottom = H - margin - footerH
-                  val colHeaderH = 40f
-                  val halfW = (W - 2 * margin) / 2f
-
-                  fun drawDataHalf(isRight: Boolean, operators: List<OperatorGroupSpec>) {
-                      val x0 = if (isRight) margin + halfW else margin
-                      val x1 = x0 + halfW
-
-                      val oprW = 64f
-                      val codeW = 168f
-                      val priceW = 152f
-                      val descW = halfW - oprW - codeW - priceW
-
-                      fillPaint.color = Color.parseColor("#1E293B")
-                      canvas.drawRect(x0, tableTop, x1, tableTop + colHeaderH, fillPaint)
-                      canvas.drawRect(x0, tableTop, x0 + oprW, tableTop + colHeaderH, borderPaint)
-                      canvas.drawRect(x0 + oprW, tableTop, x0 + oprW + codeW, tableTop + colHeaderH, borderPaint)
-                      canvas.drawRect(x0 + oprW + codeW, tableTop, x0 + oprW + codeW + priceW, tableTop + colHeaderH, borderPaint)
-                      canvas.drawRect(x0 + oprW + codeW + priceW, tableTop, x1, tableTop + colHeaderH, borderPaint)
-
-                      textPaint.color = Color.WHITE
-                      textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                      textPaint.textSize = 21f
-                      canvas.drawText("OPR", x0 + (oprW - textPaint.measureText("OPR")) / 2f, tableTop + 28f, textPaint)
-                      canvas.drawText("KODE", x0 + oprW + (codeW - textPaint.measureText("KODE")) / 2f, tableTop + 28f, textPaint)
-                      canvas.drawText("HARGA", x0 + oprW + codeW + (priceW - textPaint.measureText("HARGA")) / 2f, tableTop + 28f, textPaint)
-                      canvas.drawText("KETERANGAN", x0 + oprW + codeW + priceW + (descW - textPaint.measureText("KETERANGAN")) / 2f, tableTop + 28f, textPaint)
-
-                      val totalSubHeaders = operators.sumOf { it.subGroups.size }
-                      val totalProductRows = operators.sumOf { op -> op.subGroups.sumOf { it.items.size } }
-                      val subHeaderH = 31f
-                      val bodyAvailH = (tableBottom - (tableTop + colHeaderH) - totalSubHeaders * subHeaderH).coerceAtLeast(400f)
-                      val rowH = (bodyAvailH / totalProductRows.coerceAtLeast(1)).coerceIn(24f, 44f)
-                      val fontSize = (rowH * 0.62f).coerceIn(17f, 24f)
-
-                      var curY = tableTop + colHeaderH
-
-                      for (op in operators) {
-                          if (op.subGroups.isEmpty()) continue
-                          val opStartY = curY
-
-                          for (sub in op.subGroups) {
-                              fillPaint.color = Color.BLACK
-                              canvas.drawRect(x0 + oprW, curY, x1, curY + subHeaderH, fillPaint)
-                              canvas.drawRect(x0 + oprW, curY, x1, curY + subHeaderH, borderPaint)
-                              textPaint.color = Color.WHITE
-                              textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                              textPaint.textSize = 20f
-                              val subAreaW = halfW - oprW
-                              canvas.drawText(sub.subTitle, x0 + oprW + (subAreaW - textPaint.measureText(sub.subTitle)) / 2f, curY + 22f, textPaint)
-                              curY += subHeaderH
-
-                              for (item in sub.items) {
-                                  val rTop = curY
-                                  val rBot = rTop + rowH
-
-                                  canvas.drawRect(x0 + oprW, rTop, x0 + oprW + codeW, rBot, borderPaint)
-                                  canvas.drawRect(x0 + oprW + codeW, rTop, x0 + oprW + codeW + priceW, rBot, borderPaint)
-                                  canvas.drawRect(x0 + oprW + codeW + priceW, rTop, x1, rBot, borderPaint)
-
-                                  textPaint.color = Color.BLACK
-                                  textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                                  textPaint.textSize = fontSize
-                                  canvas.drawText(item.code, x0 + oprW + 10f, rTop + rowH * 0.72f, textPaint)
-
-                                  val pStr = formatPrice(item.price)
-                                  canvas.drawText(pStr, x0 + oprW + codeW + priceW - 12f - textPaint.measureText(pStr), rTop + rowH * 0.72f, textPaint)
-
-                                  textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
-                                  val descEllipsized = TextUtils.ellipsize(item.description, textPaint, descW - 18f, TextUtils.TruncateAt.END).toString()
-                                  canvas.drawText(descEllipsized, x0 + oprW + codeW + priceW + 10f, rTop + rowH * 0.72f, textPaint)
-
-                                  curY = rBot
-                              }
-                          }
-
-                          val opEndY = curY
-                          fillPaint.color = op.sidebarBg
-                          canvas.drawRect(x0, opStartY, x0 + oprW, opEndY, fillPaint)
-                          canvas.drawRect(x0, opStartY, x0 + oprW, opEndY, borderPaint)
-
-                          canvas.save()
-                          val centerX = x0 + oprW / 2f
-                          val centerY = (opStartY + opEndY) / 2f
-                          canvas.rotate(-90f, centerX, centerY)
-                          textPaint.color = op.sidebarFg
-                          textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                          textPaint.textSize = 28f
-                          val labelW = textPaint.measureText(op.operatorLabel)
-                          canvas.drawText(op.operatorLabel, centerX - labelW / 2f, centerY + 10f, textPaint)
-                          canvas.restore()
-                      }
-                  }
-
-                  drawDataHalf(isRight = false, operators = leftOperators)
-                  drawDataHalf(isRight = true, operators = rightOperators)
-
-                  canvas.drawLine(margin + halfW, tableTop, margin + halfW, tableBottom, thickDividerPaint)
-
-                  textPaint.color = Color.parseColor("#334155")
-                  textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
-                  textPaint.textSize = 20f
-                  canvas.drawText("*Harga sewaktu-waktu dapat berubah tanpa pemberitahuan terlebih dahulu.", margin, H - margin + 22f, textPaint)
-
-                  if (profile.showWatermark) {
-                      textPaint.color = Color.parseColor("#64748B")
-                      textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.ITALIC)
-                      val wm = profile.buildWatermarkText(dateStr)
-                      canvas.drawText(wm, W - margin - textPaint.measureText(wm), H - margin + 22f, textPaint)
-                  }
-
-                  return bmp
               }
           }
           EOF
 
-          # 3. Adapter & Layout Item Produk Ringan (tanpa lag saat scroll/edit)
+          # 3. Adapter & Layout Item Produk
           cat << 'EOF' > app/src/main/res/layout/item_product_price.xml
           <?xml version="1.0" encoding="utf-8"?>
           <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
@@ -1442,7 +951,7 @@ jobs:
           }
           EOF
 
-          # 4. Activity Utama & SalesEditActivity (Ringan, Filter Sub-Judul Kolom, Ekspor 2 File Terpisah)
+          # 4. Layout & MainActivity
           cat << 'EOF' > app/src/main/res/layout/activity_main.xml
           <?xml version="1.0" encoding="utf-8"?>
           <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
@@ -1451,7 +960,6 @@ jobs:
               android:background="#F1F5F9"
               android:orientation="vertical">
 
-              <!-- Header Bar -->
               <LinearLayout
                   android:layout_width="match_parent"
                   android:layout_height="wrap_content"
@@ -1504,7 +1012,6 @@ jobs:
                       android:textSize="12sp" />
               </LinearLayout>
 
-              <!-- Filter Sheet & Sub-Judul Kolom -->
               <LinearLayout
                   android:layout_width="match_parent"
                   android:layout_height="wrap_content"
@@ -1571,7 +1078,6 @@ jobs:
                   </LinearLayout>
               </LinearLayout>
 
-              <!-- Loading Bar -->
               <ProgressBar
                   android:id="@+id/progressBar"
                   style="?android:attr/progressBarStyleHorizontal"
@@ -1580,7 +1086,6 @@ jobs:
                   android:indeterminate="true"
                   android:visibility="gone" />
 
-              <!-- Daftar Produk -->
               <androidx.recyclerview.widget.RecyclerView
                   android:id="@+id/rvProducts"
                   android:layout_width="match_parent"
@@ -1589,7 +1094,6 @@ jobs:
                   android:clipToPadding="false"
                   android:padding="10dp" />
 
-              <!-- Bottom Action Bar: Ekspor 2 File Terpisah (Depan & Belakang) -->
               <LinearLayout
                   android:layout_width="match_parent"
                   android:layout_height="wrap_content"
@@ -1711,7 +1215,7 @@ jobs:
                   setContentView(binding.root)
 
                   excelManager = ExcelBrochureManager(this)
-                  exporter = BrochureExporter(this)
+                  exporter = BrochureExporter(this, excelManager)
                   salesProfile = excelManager.loadSalesProfile()
 
                   setupRecyclerView()
@@ -1761,9 +1265,7 @@ jobs:
                       override fun onNothingSelected(parent: AdapterView<*>?) {}
                   }
 
-                  binding.btnPickSubHeading.setOnClickListener {
-                      showSubHeadingPickerDialog()
-                  }
+                  binding.btnPickSubHeading.setOnClickListener { showSubHeadingPickerDialog() }
 
                   binding.etSearch.addTextChangedListener(object : TextWatcher {
                       override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -1813,13 +1315,8 @@ jobs:
                       }
                   }
 
-                  binding.btnExportJpg.setOnClickListener {
-                      runDualExport(isPdf = false)
-                  }
-
-                  binding.btnExportPdf.setOnClickListener {
-                      runDualExport(isPdf = true)
-                  }
+                  binding.btnExportJpg.setOnClickListener { runDriveExport(isPdf = false) }
+                  binding.btnExportPdf.setOnClickListener { runDriveExport(isPdf = true) }
               }
 
               private fun loadProductsAsync(forceReset: Boolean) {
@@ -1912,19 +1409,19 @@ jobs:
                   binding.tvSubtitleInfo.text = "Sales: ${salesProfile.salesName} • Menampilkan ${list.size} produk"
               }
 
-              private fun runDualExport(isPdf: Boolean) {
+              private fun runDriveExport(isPdf: Boolean) {
                   val snapshot = allProducts.toList()
                   val profileSnapshot = salesProfile
-                  val label = if (isPdf) "Membuat 2 file PDF (Depan & Belakang)..." else "Membuat 2 gambar JPG HD (Depan & Belakang)..."
+                  val label = if (isPdf) "Render 2 PDF via Google Drive..." else "Render 2 JPG via Google Drive..."
                   setBusy(true, label)
 
                   executor.execute {
                       try {
                           excelManager.saveProductsCache(snapshot)
                           val res = if (isPdf) {
-                              exporter.exportSeparatePdf(snapshot, profileSnapshot)
+                              exporter.exportSeparatePdfViaDrive(snapshot, profileSnapshot)
                           } else {
-                              exporter.exportSeparateJpg(snapshot, profileSnapshot)
+                              exporter.exportSeparateJpgViaDrive(snapshot, profileSnapshot)
                           }
                           runOnUiThread {
                               setBusy(false)
@@ -1933,7 +1430,7 @@ jobs:
                       } catch (e: Exception) {
                           runOnUiThread {
                               setBusy(false)
-                              Toast.makeText(this, "Gagal ekspor: ${e.message}", Toast.LENGTH_LONG).show()
+                              Toast.makeText(this, "Gagal ekspor Drive: ${e.message}", Toast.LENGTH_LONG).show()
                           }
                       }
                   }
@@ -1941,8 +1438,8 @@ jobs:
 
               private fun showDualExportDoneDialog(res: DualExportResult, mimeType: String) {
                   val options = arrayOf(
-                      "Kirim / Buka File 1 (Depan: BEPS RELOAD)",
-                      "Kirim / Buka File 2 (Belakang: PAKET DATA)",
+                      "Kirim / Buka File 1 (Depan)",
+                      "Kirim / Buka File 2 (Belakang)",
                       "Bagikan 2 File Sekaligus (Depan & Belakang)"
                   )
                   AlertDialog.Builder(this)
@@ -2010,7 +1507,7 @@ jobs:
                       setPadding(48, 24, 48, 8)
                   }
                   val etName = EditText(this).apply {
-                      hint = "Nama Sales (contoh: RAMLI / YONO)"
+                      hint = "Nama Sales"
                       setText(salesProfile.salesName)
                   }
                   val etPhone = EditText(this).apply {
@@ -2075,7 +1572,7 @@ jobs:
           }
           EOF
 
-          # 5. SalesEditActivity disinkronkan agar tidak memanggil method lama yang sudah diganti
+          # 5. SalesEditActivity & AboutActivity & Manifest
           cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/ui/SalesEditActivity.kt
           package com.mastiwul.brosursales.ui
 
@@ -2093,7 +1590,6 @@ jobs:
           }
           EOF
 
-          # 6. Sinkronkan AboutActivity & activity_about.xml
           cat << 'EOF' > app/src/main/res/layout/activity_about.xml
           <?xml version="1.0" encoding="utf-8"?>
           <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
@@ -2187,16 +1683,19 @@ jobs:
                   binding.tvOwner.text = "Developer / Owner: MasTiwul"
                   binding.tvVersion.text = "Versi: ${BuildConfig.VERSION_NAME} (Build #${BuildConfig.VERSION_CODE})"
                   binding.tvChangelog.text = """
-                      • Engine async + cache lokal instan (bebas lag / Not Responding)
-                      • Filter produk berdasarkan Sheet & Sub-Judul Kolom (Saldo Gojek Driver, Saldo DANA, Indosat Data 5G, dll)
-                      • Ekspor 2 file terpisah (Halaman Depan & Halaman Belakang) untuk format JPG maupun PDF
+                      • Edit value harga, keterangan, nama sales & nomor HP pada workbook .xlsx tanpa mengubah tata letak/ikon
+                      • Render 2 file terpisah (Depan & Belakang) lewat Google Drive / Apps Script tanpa login akun sales di HP
+                      • Filter berdasarkan Sheet & Sub-Judul Kolom dengan cache lokal cepat
                   """.trimIndent()
               }
           }
           EOF
 
-          # 7. Pastikan FileProvider terdaftar di AndroidManifest.xml
           MANIFEST="app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ] && ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
+            sed -i 's|<manifest |<manifest xmlns:android="http://schemas.android.com/apk/res/android" |' "$MANIFEST"
+            sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET" />\n\n    <application|' "$MANIFEST"
+          fi
           if [ -f "$MANIFEST" ] && ! grep -q "FileProvider" "$MANIFEST"; then
             sed -i 's|</application>|        <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.fileprovider" android:exported="false" android:grantUriPermissions="true"><meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" /></provider>\n    </application>|' "$MANIFEST"
           fi
