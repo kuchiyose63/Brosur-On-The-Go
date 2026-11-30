@@ -128,7 +128,7 @@ jobs:
           }
           EOF
 
-      - name: Fix package paths & ensure ExcelBrochureManager
+      - name: Update ExcelBrochureManager & 2-Page A4 Portrait BrochureExporter
         run: |
           mkdir -p app/src/main/java/com/mastiwul/brosursales/auth
           mkdir -p app/src/main/java/com/mastiwul/brosursales/about
@@ -140,22 +140,12 @@ jobs:
           [ -f SessionManager.kt ] && mv -f SessionManager.kt app/src/main/java/com/mastiwul/brosursales/auth/
           [ -d res ] && cp -rn res/* app/src/main/res/
 
-          # Hapus BrochureModels.kt jika ProductItem.kt sudah ada
           if [ -f app/src/main/java/com/mastiwul/brosursales/model/ProductItem.kt ]; then
             rm -f BrochureModels.kt app/src/main/java/com/mastiwul/brosursales/model/BrochureModels.kt
-          elif [ -f BrochureModels.kt ]; then
-            mv -f BrochureModels.kt app/src/main/java/com/mastiwul/brosursales/model/
           fi
 
-          # Cari ExcelBrochureManager.kt di Git; jika belum ada di commit, buat otomatis
-          TARGET_EXCEL="app/src/main/java/com/mastiwul/brosursales/excel/ExcelBrochureManager.kt"
-          if [ ! -f "$TARGET_EXCEL" ]; then
-            FOUND_EXCEL=$(find . -type f -iname "*ExcelBrochureManager*.kt" -not -path "./.git/*" -print -quit)
-            if [ -n "$FOUND_EXCEL" ]; then
-              cp "$FOUND_EXCEL" "$TARGET_EXCEL"
-            else
-              echo "ExcelBrochureManager.kt belum ada di commit, membuat otomatis..."
-              cat << 'EOF' > "$TARGET_EXCEL"
+          # 1. Tulis ulang ExcelBrochureManager.kt dengan pemetaan grup operator & sub-kategori presisi
+          cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/excel/ExcelBrochureManager.kt
           package com.mastiwul.brosursales.excel
 
           import android.content.Context
@@ -200,23 +190,8 @@ jobs:
                           val sheetName = sheet.sheetName.trim()
                           val isDataSheet = !sheetName.equals("MODEL1", ignoreCase = true)
 
-                          var currentOperator = if (isDataSheet) "PAKET DATA" else "PULSA & PPOB"
-                          var currentCategory = sheetName
-
                           for (rIndex in 0..sheet.lastRowNum) {
                               val row = sheet.getRow(rIndex) ?: continue
-                              val rowTexts = extractRowTexts(row)
-                              if (rowTexts.isEmpty()) continue
-
-                              if (rowTexts.size == 1 && rowTexts[0].length in 3..45) {
-                                  val headerCandidate = rowTexts[0].uppercase()
-                                  if (!productCodeRegex.matches(headerCandidate) && headerCandidate.none { it.isDigit() }) {
-                                      currentOperator = headerCandidate
-                                      currentCategory = headerCandidate
-                                      continue
-                                  }
-                              }
-
                               for (cIndex in 0 until row.lastCellNum) {
                                   val cell = row.getCell(cIndex) ?: continue
                                   val rawCode = getCellString(cell).trim().uppercase()
@@ -225,14 +200,15 @@ jobs:
 
                                   val detectedPrice = findPriceNearCell(row, cIndex) ?: continue
                                   val detectedDesc = findDescriptionNearCell(row, cIndex)
+                                  val (operatorGroup, subCategory) = classifyProduct(rawCode, isDataSheet)
 
                                   seenCodes.add(rawCode)
                                   result.add(
                                       ProductItem(
                                           code = rawCode,
                                           sheetTarget = if (isDataSheet) "DATA(ini yg update)" else "MODEL1",
-                                          category = currentCategory,
-                                          operator = currentOperator,
+                                          category = subCategory,
+                                          operator = operatorGroup,
                                           defaultPrice = detectedPrice,
                                           price = detectedPrice,
                                           description = detectedDesc,
@@ -246,6 +222,70 @@ jobs:
                   }
 
                   return result
+              }
+
+              private fun classifyProduct(code: String, isDataSheet: Boolean): Pair<String, String> {
+                  if (!isDataSheet) {
+                      // Sheet 1: MODEL1 (BEPS RELOAD)
+                      return when {
+                          code.startsWith("SP") && !code.startsWith("SOP") -> "PULSA PROMO" to "TSEL"
+                          code.startsWith("IPR") -> "PULSA PROMO" to "ISAT"
+                          code.startsWith("XPR") -> "PULSA PROMO" to "XL"
+                          code.startsWith("TPR") -> "PULSA PROMO" to "TRI"
+                          code.startsWith("XPLN") -> "PULSA PROMO" to "PLN"
+                          code.startsWith("GRD") -> "SALDO GRAB DRIVER" to "Grab Driver"
+                          code.startsWith("MAXC") -> "SALDO MAXIM CUSTOMER" to "Maxim Customer"
+                          code.startsWith("MAXD") -> "SALDO MAXIM DRIVER" to "Maxim Driver"
+                          code.startsWith("TPN") -> "PAKET TELP TELKOMSEL" to "Telkomsel"
+                          code.startsWith("GD") -> "SALDO GOJEK DRIVER" to "Gojek Driver"
+                          code.startsWith("GJ") -> "SALDO GOPAY CUSTOMER" to "GoPay"
+                          code.startsWith("GB") -> "SALDO OVO" to "OVO"
+                          code.startsWith("PLN") -> "PULSA REGULER PLN" to "PLN"
+                          code.startsWith("IT") -> "PAKET TELP INDOSAT" to "Indosat"
+                          code.startsWith("SOP") -> "SALDO SHOPEEPAY" to "ShopeePay"
+                          code.startsWith("DANA") -> "SALDO DANA" to "DANA"
+                          code.startsWith("FR") -> "PULSA REGULER SMARTFREN" to "Smartfren"
+                          code.startsWith("XT") -> "PAKET TELP XL" to "XL"
+                          code.startsWith("T") -> "PULSA REGULER TSEL PROMO" to "Telkomsel"
+                          code.startsWith("S") -> "PULSA REGULER TSEL" to "Telkomsel"
+                          code.startsWith("X") -> "PULSA REGULER XL/AXIS" to "XL / Axis"
+                          code.startsWith("I") -> "PULSA REGULER INDOSAT" to "Indosat"
+                          else -> "PULSA & PPOB" to "BEPS RELOAD"
+                      }
+                  } else {
+                      // Sheet 2: DATA(ini yg update) (PRODUK PAKET DATA BEPS)
+                      return when {
+                          code.startsWith("ID") -> "INDOSAT OOREDOO" to "INDOSAT FREEDOM UNLIMITED"
+                          code.startsWith("IH") -> "INDOSAT OOREDOO" to "INDOSAT FREEDOM HARIAN AREA JABO"
+                          code.startsWith("IFN") -> "INDOSAT OOREDOO" to "INDOSAT FREEDOM INTERNET"
+                          code.startsWith("IG") -> "INDOSAT OOREDOO" to "INDOSAT DATA 5G *NEW!!"
+
+                          code.startsWith("XCV") || code.startsWith("XC") -> "XL DATA" to "XL BULANAN (XTRA COMBO)"
+                          code.startsWith("XF") && (code.endsWith("H") || code.contains("G1H") || code.contains("G2H") || code.contains("G3H") || code.contains("G5H") || code.contains("G10H") || code.contains("G14H")) ->
+                              "XL DATA" to "XL FLEX MINI"
+                          code.startsWith("XF") -> "XL DATA" to "XL FLEX MAX"
+
+                          code.startsWith("AM") -> "AXIS DATA" to "AXIS DATA AIGO MINI"
+                          code.startsWith("AB") -> "AXIS DATA" to "AXIS DATA BULANAN *NEW!!"
+
+                          code.startsWith("VFT") -> "TELKOMSEL" to "PAKET DATA JABO TELKOMSEL"
+                          code.startsWith("SDJ") -> "TELKOMSEL" to "TELKOMSEL BULANAN JABO"
+                          code.startsWith("TM") -> "TELKOMSEL" to "TELKOMSEL MINGGUAN JABO"
+                          code.startsWith("THJ") -> "TELKOMSEL" to "TELKOMSEL HARIAN JABO"
+                          code.startsWith("TFN") -> "TELKOMSEL" to "TELKOMSEL FLASH NASIONAL"
+                          code.startsWith("BY") -> "TELKOMSEL" to "PAKET DATA BY.U *NEW!!"
+
+                          code.startsWith("TA") -> "TRI DATA" to "TRI BULANAN (AON)"
+                          code.startsWith("VH") -> "TRI DATA" to "TRI DATA HARIAN *NEW!!"
+                          code.startsWith("TY") -> "TRI DATA" to "TRI BULANAN (HAPPY)"
+                          code.startsWith("TG") -> "TRI DATA" to "TRI HAPPY 5G *NEW!!"
+
+                          code.startsWith("SVM") || code.startsWith("SH") -> "SMARTFREN" to "SMART DATA HARIAN"
+                          code.startsWith("SVN") -> "SMARTFREN" to "SMART DATA NONSTOP"
+                          code.startsWith("SVU") -> "SMARTFREN" to "SMART DATA UNLIMITED"
+                          else -> "PAKET DATA" to "PAKET DATA LAINNYA"
+                      }
+                  }
               }
 
               fun importPricesByCode(uri: Uri, currentProducts: List<ProductItem>): List<ProductItem> {
@@ -308,11 +348,18 @@ jobs:
                                   val text = getCellString(cell).trim()
                                   val upper = text.uppercase()
 
-                                  if (upper.contains("RAMLI")) {
-                                      cell.setCellValue(text.replace("RAMLI", profile.salesName, ignoreCase = true))
+                                  if (upper.contains("RAMLI") || upper.contains("YONO")) {
+                                      cell.setCellValue(
+                                          text.replace("RAMLI", profile.salesName, ignoreCase = true)
+                                              .replace("YONO", profile.salesName, ignoreCase = true)
+                                      )
                                   }
-                                  if (text.contains("0889-9422-5695")) {
-                                      cell.setCellValue(text.replace("0889-9422-5695", profile.salesPhone))
+                                  if (text.contains("0889-9422-5695") || text.contains("0838-0643-3501") || text.contains("085813141516")) {
+                                      cell.setCellValue(
+                                          text.replace("0889-9422-5695", profile.salesPhone)
+                                              .replace("0838-0643-3501", profile.salesPhone)
+                                              .replace("085813141516", profile.salesPhone)
+                                      )
                                   }
 
                                   val matchedProduct = productMap[upper] ?: continue
@@ -334,16 +381,6 @@ jobs:
                   }
 
                   return outputFile
-              }
-
-              private fun extractRowTexts(row: Row): List<String> {
-                  val list = mutableListOf<String>()
-                  for (i in 0 until row.lastCellNum) {
-                      val cell = row.getCell(i) ?: continue
-                      val value = getCellString(cell).trim()
-                      if (value.isNotEmpty()) list.add(value)
-                  }
-                  return list
               }
 
               private fun getCellString(cell: Cell): String {
@@ -448,20 +485,721 @@ jobs:
               }
           }
           EOF
-            fi
-          fi
 
-          sed -i 's/\r$//' "$TARGET_EXCEL"
-          if grep -q "^[[:space:]]*package[[:space:]]" "$TARGET_EXCEL"; then
-            sed -i 's/^[[:space:]]*package[[:space:]].*/package com.mastiwul.brosursales.excel/' "$TARGET_EXCEL"
+          # 2. Deteksi BrochureExporter.kt yang ada agar package & return type tetap kompatibel 100%
+          FOUND_EXPORTER=$(find app/src/main/java -type f -name "BrochureExporter.kt" | head -n 1)
+          if [ -z "$FOUND_EXPORTER" ]; then
+            mkdir -p app/src/main/java/com/mastiwul/brosursales/export
+            FOUND_EXPORTER="app/src/main/java/com/mastiwul/brosursales/export/BrochureExporter.kt"
+            EXPORTER_PKG="package com.mastiwul.brosursales.export"
           else
-            sed -i '1i package com.mastiwul.brosursales.excel' "$TARGET_EXCEL"
+            EXPORTER_PKG=$(grep "^[[:space:]]*package[[:space:]]" "$FOUND_EXPORTER" | head -n 1 | tr -d '\r')
           fi
 
-          echo "ExcelBrochureManager siap dikompilasi:"
-          head -n 5 "$TARGET_EXCEL"
+          RET_TYPE="File"
+          if grep -q "):[[:space:]]*Uri" "$FOUND_EXPORTER" 2>/dev/null; then
+            RET_TYPE="Uri"
+          elif grep -q "):[[:space:]]*String" "$FOUND_EXPORTER" 2>/dev/null; then
+            RET_TYPE="String"
+          fi
 
-          # Sinkronkan activity_about.xml dan AboutActivity.kt
+          echo "Updating $FOUND_EXPORTER ($EXPORTER_PKG, return type: $RET_TYPE)"
+
+          cat << EOF > "$FOUND_EXPORTER"
+          $EXPORTER_PKG
+
+          import android.content.ContentValues
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Rect
+          import android.graphics.RectF
+          import android.graphics.Typeface
+          import android.graphics.pdf.PdfDocument
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Environment
+          import android.provider.MediaStore
+          import android.text.TextPaint
+          import android.text.TextUtils
+          import androidx.core.content.FileProvider
+          import com.mastiwul.brosursales.model.ProductItem
+          import com.mastiwul.brosursales.model.SalesProfile
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.text.DecimalFormat
+          import java.text.DecimalFormatSymbols
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class BrochureExporter(private val context: Context) {
+
+              private val rupiahFormat = DecimalFormat("#,###", DecimalFormatSymbols(Locale("id", "ID")).apply {
+                  groupingSeparator = '.'
+              })
+
+              private fun formatPrice(price: Long): String = rupiahFormat.format(price)
+
+              private fun convertResult(file: File): $RET_TYPE {
+                  return when ("$RET_TYPE") {
+                      "Uri" -> try {
+                          FileProvider.getUriForFile(context, "\${context.packageName}.fileprovider", file)
+                      } catch (_: Exception) {
+                          Uri.fromFile(file)
+                      }
+                      "String" -> file.absolutePath
+                      else -> file
+                  } as $RET_TYPE
+              }
+
+              // Alias method agar kompatibel dengan semua pemanggilan di MainActivity / SalesEditActivity
+              fun exportToJpg(products: List<ProductItem>, profile: SalesProfile): $RET_TYPE = convertResult(generateTwoPageJpg(products, profile))
+              fun exportToJpg(profile: SalesProfile, products: List<ProductItem>): $RET_TYPE = convertResult(generateTwoPageJpg(products, profile))
+              fun exportJpg(products: List<ProductItem>, profile: SalesProfile): $RET_TYPE = convertResult(generateTwoPageJpg(products, profile))
+              fun exportJpg(profile: SalesProfile, products: List<ProductItem>): $RET_TYPE = convertResult(generateTwoPageJpg(products, profile))
+              fun exportAsJpg(products: List<ProductItem>, profile: SalesProfile): $RET_TYPE = convertResult(generateTwoPageJpg(products, profile))
+
+              fun exportToPdf(products: List<ProductItem>, profile: SalesProfile): $RET_TYPE = convertResult(generateTwoPagePdf(products, profile))
+              fun exportToPdf(profile: SalesProfile, products: List<ProductItem>): $RET_TYPE = convertResult(generateTwoPagePdf(products, profile))
+              fun exportPdf(products: List<ProductItem>, profile: SalesProfile): $RET_TYPE = convertResult(generateTwoPagePdf(products, profile))
+              fun exportPdf(profile: SalesProfile, products: List<ProductItem>): $RET_TYPE = convertResult(generateTwoPagePdf(products, profile))
+              fun exportAsPdf(products: List<ProductItem>, profile: SalesProfile): $RET_TYPE = convertResult(generateTwoPagePdf(products, profile))
+
+              private fun generateTwoPageJpg(products: List<ProductItem>, profile: SalesProfile): File {
+                  val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+                  val outDir = File(context.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "BrosurOnTheGo").apply { mkdirs() }
+
+                  val bmpPage1 = renderPage1BepsReload(products, profile)
+                  val filePage1 = File(outDir, "1_BEPS_RELOAD_\${profile.salesName}_\${stamp}.jpg")
+                  FileOutputStream(filePage1).use { bmpPage1.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                  saveBitmapToGallery(bmpPage1, "1_BEPS_RELOAD_\${profile.salesName}_\${stamp}.jpg")
+                  bmpPage1.recycle()
+
+                  val bmpPage2 = renderPage2PaketData(products, profile)
+                  val filePage2 = File(outDir, "2_PAKET_DATA_BEPS_\${profile.salesName}_\${stamp}.jpg")
+                  FileOutputStream(filePage2).use { bmpPage2.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                  saveBitmapToGallery(bmpPage2, "2_PAKET_DATA_BEPS_\${profile.salesName}_\${stamp}.jpg")
+                  bmpPage2.recycle()
+
+                  return filePage1
+              }
+
+              private fun generateTwoPagePdf(products: List<ProductItem>, profile: SalesProfile): File {
+                  val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+                  val outDir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS), "BrosurOnTheGo").apply { mkdirs() }
+                  val pdfFile = File(outDir, "BROSUR_BEPS_FULL_A4_\${profile.salesName}_\${stamp}.pdf")
+
+                  val bmpPage1 = renderPage1BepsReload(products, profile)
+                  val bmpPage2 = renderPage2PaketData(products, profile)
+
+                  val pdf = PdfDocument()
+                  val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+                  // Halaman 1: BEPS RELOAD (A4 Portrait 595 x 842 pt)
+                  val page1 = pdf.startPage(PdfDocument.PageInfo.Builder(595, 842, 1).create())
+                  page1.canvas.drawBitmap(bmpPage1, null, Rect(0, 0, 595, 842), paint)
+                  pdf.finishPage(page1)
+
+                  // Halaman 2: PRODUK PAKET DATA BEPS (A4 Portrait 595 x 842 pt)
+                  val page2 = pdf.startPage(PdfDocument.PageInfo.Builder(595, 842, 2).create())
+                  page2.canvas.drawBitmap(bmpPage2, null, Rect(0, 0, 595, 842), paint)
+                  pdf.finishPage(page2)
+
+                  FileOutputStream(pdfFile).use { pdf.writeTo(it) }
+                  pdf.close()
+                  bmpPage1.recycle()
+                  bmpPage2.recycle()
+
+                  return pdfFile
+              }
+
+              private fun saveBitmapToGallery(bitmap: Bitmap, displayName: String) {
+                  try {
+                      val values = ContentValues().apply {
+                          put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                          put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                              put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/BrosurOnTheGo")
+                              put(MediaStore.Images.Media.IS_PENDING, 1)
+                          }
+                      }
+                      val resolver = context.contentResolver
+                      val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
+                      resolver.openOutputStream(uri)?.use { out ->
+                          bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                      }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                          values.clear()
+                          values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                          resolver.update(uri, values, null, null)
+                      }
+                  } catch (_: Exception) {
+                  }
+              }
+
+              // =========================================================================
+              // HALAMAN 1: BEPS RELOAD (3 KOLOM A4 PORTRAIT - SESUAI SHEET MODEL1)
+              // =========================================================================
+              private fun renderPage1BepsReload(products: List<ProductItem>, profile: SalesProfile): Bitmap {
+                  val W = 2480
+                  val H = 3508
+                  val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
+                  val canvas = Canvas(bmp)
+                  canvas.drawColor(Color.WHITE)
+
+                  val margin = 44f
+                  val dateStr = SimpleDateFormat("dd-MMM-yyyy", Locale("id", "ID")).format(Date())
+                  val modelItems = products.filter { !it.sheetTarget.contains("DATA", ignoreCase = true) }
+
+                  val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      color = Color.BLACK
+                      style = Paint.Style.STROKE
+                      strokeWidth = 2.2f
+                  }
+                  val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+                  val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
+
+                  // --- HEADER ATAS ---
+                  val headerTop = margin
+                  val headerH = 175f
+
+                  // Logo BEPS kiri
+                  textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD_ITALIC)
+                  textPaint.textSize = 84f
+                  textPaint.color = Color.parseColor("#0D2B52")
+                  canvas.drawText("BEPS", margin + 12f, headerTop + 95f, textPaint)
+                  fillPaint.color = Color.parseColor("#D32F2F")
+                  canvas.drawRect(margin + 12f, headerTop + 108f, margin + 275f, headerTop + 120f, fillPaint)
+
+                  // Judul Tengah
+                  textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                  textPaint.textSize = 72f
+                  textPaint.color = Color.BLACK
+                  val titleStr = "BEPS RELOAD"
+                  val titleW = textPaint.measureText(titleStr)
+                  canvas.drawText(titleStr, (W - titleW) / 2f, headerTop + 76f, textPaint)
+
+                  val addrBox = RectF(520f, headerTop + 94f, W - 520f, headerTop + 144f)
+                  canvas.drawRect(addrBox, borderPaint)
+                  textPaint.textSize = 27f
+                  val addrStr = "JL WR SUPRATMAN NO 10 KAMPUNG UTAN CIPUTAT TIMUR"
+                  canvas.drawText(addrStr, addrBox.centerX() - textPaint.measureText(addrStr) / 2f, addrBox.centerY() + 10f, textPaint)
+
+                  // Badge kanan: Transaksi Non STOP 24 JAM
+                  val badgeBox = RectF(W - margin - 380f, headerTop + 14f, W - margin, headerTop + 146f)
+                  canvas.drawRect(badgeBox, borderPaint)
+                  textPaint.textSize = 26f
+                  val s1 = "Transaksi Non STOP"
+                  canvas.drawText(s1, badgeBox.centerX() - textPaint.measureText(s1) / 2f, badgeBox.top + 38f, textPaint)
+                  fillPaint.color = Color.BLACK
+                  canvas.drawRect(badgeBox.left, badgeBox.top + 52f, badgeBox.right, badgeBox.bottom, fillPaint)
+                  textPaint.color = Color.WHITE
+                  textPaint.textSize = 48f
+                  val s2 = "24 JAM"
+                  canvas.drawText(s2, badgeBox.centerX() - textPaint.measureText(s2) / 2f, badgeBox.top + 108f, textPaint)
+
+                  // --- 3 KOLOM UTAMA ---
+                  val gridTop = headerTop + headerH + 12f
+                  val footerH = 42f
+                  val gridBottom = H - margin - footerH
+                  val colGap = 16f
+                  val colW = (W - 2 * margin - 2 * colGap) / 3f
+
+                  data class BoxBlock(
+                      val title: String,
+                      val headerColor: Int,
+                      val badgeLabel: String,
+                      val badgeBg: Int,
+                      val badgeFg: Int,
+                      val items: List<ProductItem>,
+                      val groupBySubCat: Boolean = false
+                  )
+
+                  fun itemsOf(op: String) = modelItems.filter { it.operator.equals(op, ignoreCase = true) }
+
+                  // KOLOM 1
+                  val col1Blocks = listOf(
+                      BoxBlock("PULSA PROMO !!!", Color.parseColor("#D32F2F"), "", Color.WHITE, Color.BLACK, itemsOf("PULSA PROMO"), groupBySubCat = true),
+                      BoxBlock("SALDO GRAB DRIVER", Color.BLACK, "Grab\ndriver", Color.parseColor("#00B14F"), Color.WHITE, itemsOf("SALDO GRAB DRIVER")),
+                      BoxBlock("SALDO MAXIM CUSTOMER", Color.BLACK, "maxim", Color.parseColor("#FFCC00"), Color.BLACK, itemsOf("SALDO MAXIM CUSTOMER")),
+                      BoxBlock("SALDO MAXIM DRIVER", Color.BLACK, "maxim\ndriver", Color.parseColor("#FFCC00"), Color.BLACK, itemsOf("SALDO MAXIM DRIVER")),
+                      BoxBlock("PULSA REGULER", Color.BLACK, "Telkomsel", Color.parseColor("#D32F2F"), Color.WHITE, itemsOf("PULSA REGULER TSEL PROMO")),
+                      BoxBlock("PAKET TELP TELKOMSEL", Color.BLACK, "PAKET TELP\nALL OPR", Color.parseColor("#1E293B"), Color.WHITE, itemsOf("PAKET TELP TELKOMSEL"))
+                  )
+
+                  // KOLOM 2
+                  val col2Blocks = listOf(
+                      BoxBlock("SALDO GOJEK DRIVER", Color.BLACK, "driver", Color.parseColor("#00AA13"), Color.WHITE, itemsOf("SALDO GOJEK DRIVER")),
+                      BoxBlock("SALDO GOPAY CUSTOMER", Color.BLACK, "gojek", Color.parseColor("#00AA13"), Color.WHITE, itemsOf("SALDO GOPAY CUSTOMER")),
+                      BoxBlock("SALDO OVO", Color.BLACK, "OVO", Color.parseColor("#4C2A86"), Color.WHITE, itemsOf("SALDO OVO")),
+                      BoxBlock("PULSA REGULER", Color.BLACK, "Telkomsel", Color.parseColor("#B91C1C"), Color.WHITE, itemsOf("PULSA REGULER TSEL")),
+                      BoxBlock("PULSA REGULER XL / AXIS", Color.BLACK, "XL / AXIS", Color.parseColor("#00529B"), Color.WHITE, itemsOf("PULSA REGULER XL/AXIS")),
+                      BoxBlock("TOKEN PLN", Color.BLACK, "PLN", Color.parseColor("#FACC15"), Color.parseColor("#0D2B52"), itemsOf("PULSA REGULER PLN")),
+                      BoxBlock("PAKET TELP INDOSAT", Color.BLACK, "PAKET TELP\nISAT", Color.parseColor("#FFD600"), Color.BLACK, itemsOf("PAKET TELP INDOSAT"))
+                  )
+
+                  // KOLOM 3
+                  val col3Blocks = listOf(
+                      BoxBlock("SALDO SHOPEEPAY", Color.BLACK, "SPay", Color.parseColor("#EE4D2D"), Color.WHITE, itemsOf("SALDO SHOPEEPAY")),
+                      BoxBlock("SALDO DANA", Color.BLACK, "DANA", Color.parseColor("#118EEA"), Color.WHITE, itemsOf("SALDO DANA")),
+                      BoxBlock("PULSA REGULER INDOSAT", Color.BLACK, "indosat\nooredoo", Color.parseColor("#FFD600"), Color.BLACK, itemsOf("PULSA REGULER INDOSAT")),
+                      BoxBlock("PULSA REGULER SMARTFREN", Color.BLACK, "smartfren\n4G", Color.parseColor("#D81B60"), Color.WHITE, itemsOf("PULSA REGULER SMARTFREN")),
+                      BoxBlock("PAKET TELP XL", Color.BLACK, "XL", Color.parseColor("#00529B"), Color.WHITE, itemsOf("PAKET TELP XL"))
+                  )
+
+                  fun drawProductColumn(colIndex: Int, blocks: List<BoxBlock>, extraBottomHeight: Float) {
+                      val xLeft = margin + colIndex * (colW + colGap)
+                      val totalRows = blocks.sumOf { maxOf(it.items.size, 1) }
+                      val headersOverhead = blocks.size * 74f + (blocks.size - 1) * 10f
+                      val availForRows = (gridBottom - gridTop - extraBottomHeight - headersOverhead).coerceAtLeast(400f)
+                      val rowH = (availForRows / totalRows.coerceAtLeast(1)).coerceIn(26f, 44f)
+
+                      var curY = gridTop
+                      val oprColW = colW * 0.34f
+                      val codeColW = colW * 0.33f
+                      val priceColW = colW - oprColW - codeColW
+
+                      for (blk in blocks) {
+                          val rowsCount = maxOf(blk.items.size, 1)
+                          val titleH = 38f
+                          val subHeaderH = 34f
+                          val bodyH = rowsCount * rowH
+
+                          // Header Blok
+                          fillPaint.color = blk.headerColor
+                          canvas.drawRect(xLeft, curY, xLeft + colW, curY + titleH, fillPaint)
+                          canvas.drawRect(xLeft, curY, xLeft + colW, curY + titleH, borderPaint)
+                          textPaint.color = Color.WHITE
+                          textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                          textPaint.textSize = 24f
+                          canvas.drawText(blk.title, xLeft + (colW - textPaint.measureText(blk.title)) / 2f, curY + 27f, textPaint)
+                          curY += titleH
+
+                          // Sub-header OPERATOR | KODE | HARGA
+                          fillPaint.color = Color.parseColor("#E2E8F0")
+                          canvas.drawRect(xLeft, curY, xLeft + colW, curY + subHeaderH, fillPaint)
+                          canvas.drawRect(xLeft, curY, xLeft + oprColW, curY + subHeaderH, borderPaint)
+                          canvas.drawRect(xLeft + oprColW, curY, xLeft + oprColW + codeColW, curY + subHeaderH, borderPaint)
+                          canvas.drawRect(xLeft + oprColW + codeColW, curY, xLeft + colW, curY + subHeaderH, borderPaint)
+
+                          textPaint.color = Color.BLACK
+                          textPaint.textSize = 20f
+                          canvas.drawText("OPERATOR", xLeft + (oprColW - textPaint.measureText("OPERATOR")) / 2f, curY + 24f, textPaint)
+                          canvas.drawText("KODE", xLeft + oprColW + (codeColW - textPaint.measureText("KODE")) / 2f, curY + 24f, textPaint)
+                          canvas.drawText("HARGA", xLeft + oprColW + codeColW + (priceColW - textPaint.measureText("HARGA")) / 2f, curY + 24f, textPaint)
+                          curY += subHeaderH
+
+                          val bodyTop = curY
+                          val fontSize = (rowH * 0.64f).coerceIn(18f, 25f)
+
+                          if (blk.items.isEmpty()) {
+                              canvas.drawRect(xLeft, bodyTop, xLeft + colW, bodyTop + bodyH, borderPaint)
+                              curY += bodyH + 10f
+                              continue
+                          }
+
+                          if (blk.groupBySubCat) {
+                              // Pulsa Promo: merge sel operator per sub-kategori (TSEL, ISAT, XL, TRI, PLN)
+                              var idx = 0
+                              while (idx < blk.items.size) {
+                                  val subCat = blk.items[idx].category
+                                  var endIdx = idx
+                                  while (endIdx + 1 < blk.items.size && blk.items[endIdx + 1].category == subCat) {
+                                      endIdx++
+                                  }
+                                  val groupSpanH = (endIdx - idx + 1) * rowH
+                                  val groupTop = bodyTop + idx * rowH
+                                  canvas.drawRect(xLeft, groupTop, xLeft + oprColW, groupTop + groupSpanH, borderPaint)
+                                  textPaint.color = Color.parseColor("#B91C1C")
+                                  textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                                  textPaint.textSize = fontSize
+                                  canvas.drawText(subCat, xLeft + (oprColW - textPaint.measureText(subCat)) / 2f, groupTop + groupSpanH / 2f + fontSize * 0.35f, textPaint)
+                                  idx = endIdx + 1
+                              }
+                          } else {
+                              // Kotak Logo/Badge Operator di sisi kiri
+                              val pad = 8f
+                              val badgeRect = RectF(xLeft + pad, bodyTop + pad, xLeft + oprColW - pad, bodyTop + bodyH - pad)
+                              canvas.drawRect(xLeft, bodyTop, xLeft + oprColW, bodyTop + bodyH, borderPaint)
+                              fillPaint.color = blk.badgeBg
+                              canvas.drawRoundRect(badgeRect, 12f, 12f, fillPaint)
+                              textPaint.color = blk.badgeFg
+                              textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                              val lines = blk.badgeLabel.split("\n")
+                              val badgeFont = (oprColW * 0.16f).coerceIn(20f, 34f)
+                              textPaint.textSize = badgeFont
+                              val startTextY = badgeRect.centerY() - ((lines.size - 1) * badgeFont * 0.55f) + badgeFont * 0.35f
+                              lines.forEachIndexed { lIdx, line ->
+                                  canvas.drawText(line, badgeRect.centerX() - textPaint.measureText(line) / 2f, startTextY + lIdx * badgeFont * 1.15f, textPaint)
+                              }
+                          }
+
+                          // Baris Kode & Harga
+                          blk.items.forEachIndexed { i, item ->
+                              val rTop = bodyTop + i * rowH
+                              val rBot = rTop + rowH
+                              canvas.drawRect(xLeft + oprColW, rTop, xLeft + oprColW + codeColW, rBot, borderPaint)
+                              canvas.drawRect(xLeft + oprColW + codeColW, rTop, xLeft + colW, rBot, borderPaint)
+
+                              textPaint.color = Color.BLACK
+                              textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                              textPaint.textSize = fontSize
+                              val codeStr = item.code
+                              canvas.drawText(codeStr, xLeft + oprColW + (codeColW - textPaint.measureText(codeStr)) / 2f, rTop + rowH * 0.72f, textPaint)
+
+                              val pStr = formatPrice(item.price)
+                              canvas.drawText(pStr, xLeft + colW - 14f - textPaint.measureText(pStr), rTop + rowH * 0.72f, textPaint)
+                          }
+
+                          curY = bodyTop + bodyH + 10f
+                      }
+
+                      // --- KOTAK INFORMASI BAWAH TIAP KOLOM ---
+                      val boxTop = curY
+                      val boxBot = gridBottom
+                      if (boxBot - boxTop > 120f) {
+                          when (colIndex) {
+                              0 -> {
+                                  // CARA TRANSAKSI
+                                  fillPaint.color = Color.BLACK
+                                  canvas.drawRect(xLeft, boxTop, xLeft + colW, boxTop + 36f, fillPaint)
+                                  textPaint.color = Color.WHITE
+                                  textPaint.textSize = 22f
+                                  canvas.drawText("CARA TRANSAKSI", xLeft + (colW - textPaint.measureText("CARA TRANSAKSI")) / 2f, boxTop + 26f, textPaint)
+
+                                  val rows = listOf(
+                                      "CEK SALDO" to "SAL",
+                                      "ISI PULSA" to "NOMINAL.TUJUAN.PIN",
+                                      "CONTOH" to "10.085319949995.1234",
+                                      "ISI PULSA 2X" to "NOMINAL.2.TUJUAN.PIN",
+                                      "CEK STATUS" to "CEK.nomortujuan"
+                                  )
+                                  val rStep = (boxBot - boxTop - 36f) / rows.size
+                                  rows.forEachIndexed { idx, (k, v) ->
+                                      val y0 = boxTop + 36f + idx * rStep
+                                      canvas.drawRect(xLeft, y0, xLeft + colW * 0.36f, y0 + rStep, borderPaint)
+                                      canvas.drawRect(xLeft + colW * 0.36f, y0, xLeft + colW, y0 + rStep, borderPaint)
+                                      textPaint.color = Color.BLACK
+                                      textPaint.textSize = 18f
+                                      canvas.drawText(k, xLeft + 8f, y0 + rStep * 0.68f, textPaint)
+                                      canvas.drawText(v, xLeft + colW * 0.36f + 8f, y0 + rStep * 0.68f, textPaint)
+                                  }
+                              }
+                              1 -> {
+                                  // CUSTOMER SERVICE & ONLINE CENTER
+                                  fillPaint.color = Color.BLACK
+                                  canvas.drawRect(xLeft, boxTop, xLeft + colW, boxTop + 36f, fillPaint)
+                                  textPaint.color = Color.WHITE
+                                  textPaint.textSize = 22f
+                                  canvas.drawText("CUSTOMER SERVICE", xLeft + (colW - textPaint.measureText("CUSTOMER SERVICE")) / 2f, boxTop + 26f, textPaint)
+
+                                  val midY = boxTop + (boxBot - boxTop) * 0.56f
+                                  canvas.drawRect(xLeft, boxTop + 36f, xLeft + colW, midY, borderPaint)
+                                  textPaint.color = Color.BLACK
+                                  textPaint.textSize = 24f
+                                  val l1 = "Telp / WA"
+                                  canvas.drawText(l1, xLeft + (colW - textPaint.measureText(l1)) / 2f, boxTop + 72f, textPaint)
+                                  textPaint.textSize = 36f
+                                  val csPhone = if (profile.salesPhone.isNotBlank()) profile.salesPhone else "085813141516"
+                                  canvas.drawText(csPhone, xLeft + (colW - textPaint.measureText(csPhone)) / 2f, boxTop + 118f, textPaint)
+
+                                  fillPaint.color = Color.BLACK
+                                  canvas.drawRect(xLeft, midY, xLeft + colW, midY + 34f, fillPaint)
+                                  textPaint.color = Color.WHITE
+                                  textPaint.textSize = 21f
+                                  canvas.drawText("ONLINE CENTER", xLeft + (colW - textPaint.measureText("ONLINE CENTER")) / 2f, midY + 24f, textPaint)
+                                  canvas.drawRect(xLeft, midY + 34f, xLeft + colW, boxBot, borderPaint)
+                                  textPaint.color = Color.BLACK
+                                  textPaint.textSize = 22f
+                                  val wa1 = "WA CENTER : 085 7171 92021"
+                                  canvas.drawText(wa1, xLeft + (colW - textPaint.measureText(wa1)) / 2f, midY + 72f, textPaint)
+                              }
+                              2 -> {
+                                  // BAYAR TAGIHAN + INFORMASI LEBIH LANJUT (HUB SALES)
+                                  fillPaint.color = Color.BLACK
+                                  canvas.drawRect(xLeft, boxTop, xLeft + colW, boxTop + 36f, fillPaint)
+                                  textPaint.color = Color.WHITE
+                                  textPaint.textSize = 22f
+                                  canvas.drawText("BAYAR TAGIHAN & INFO LANJUT", xLeft + (colW - textPaint.measureText("BAYAR TAGIHAN & INFO LANJUT")) / 2f, boxTop + 26f, textPaint)
+
+                                  val ppobList = listOf(
+                                      Triple("LISTRIK", "CPJN", "BPJN"),
+                                      Triple("BPJS", "CBPJS", "BBPJS"),
+                                      Triple("PDAM", "CPLJY", "BPLJY"),
+                                      Triple("TELKOM", "CTEL", "BTEL"),
+                                      Triple("HALO", "CHALO", "BHALO")
+                                  )
+                                  val hubH = 118f
+                                  val ppobH = (boxBot - boxTop - 36f - hubH).coerceAtLeast(110f)
+                                  val pStep = ppobH / ppobList.size
+                                  ppobList.forEachIndexed { idx, (n, c, b) ->
+                                      val y0 = boxTop + 36f + idx * pStep
+                                      canvas.drawRect(xLeft, y0, xLeft + colW * 0.44f, y0 + pStep, borderPaint)
+                                      canvas.drawRect(xLeft + colW * 0.44f, y0, xLeft + colW * 0.72f, y0 + pStep, borderPaint)
+                                      canvas.drawRect(xLeft + colW * 0.72f, y0, xLeft + colW, y0 + pStep, borderPaint)
+                                      textPaint.color = Color.BLACK
+                                      textPaint.textSize = 18f
+                                      canvas.drawText(n, xLeft + 8f, y0 + pStep * 0.70f, textPaint)
+                                      canvas.drawText(c, xLeft + colW * 0.44f + 8f, y0 + pStep * 0.70f, textPaint)
+                                      canvas.drawText(b, xLeft + colW * 0.72f + 8f, y0 + pStep * 0.70f, textPaint)
+                                  }
+
+                                  val hubTop = boxBot - hubH
+                                  fillPaint.color = Color.BLACK
+                                  canvas.drawRect(xLeft, hubTop, xLeft + colW, hubTop + 32f, fillPaint)
+                                  textPaint.color = Color.WHITE
+                                  textPaint.textSize = 20f
+                                  canvas.drawText("INFORMASI LEBIH LANJUT", xLeft + (colW - textPaint.measureText("INFORMASI LEBIH LANJUT")) / 2f, hubTop + 23f, textPaint)
+
+                                  canvas.drawRect(xLeft, hubTop + 32f, xLeft + colW, boxBot, borderPaint)
+                                  textPaint.color = Color.BLACK
+                                  textPaint.textSize = 26f
+                                  val sName = "HUB : \${profile.salesName.uppercase()}"
+                                  canvas.drawText(sName, xLeft + (colW - textPaint.measureText(sName)) / 2f, hubTop + 66f, textPaint)
+                                  textPaint.textSize = 31f
+                                  canvas.drawText(profile.salesPhone, xLeft + (colW - textPaint.measureText(profile.salesPhone)) / 2f, hubTop + 104f, textPaint)
+                              }
+                          }
+                      }
+                  }
+
+                  drawProductColumn(0, col1Blocks, 230f)
+                  drawProductColumn(1, col2Blocks, 230f)
+                  drawProductColumn(2, col3Blocks, 320f)
+
+                  // Watermark kroscek bawah
+                  if (profile.showWatermark) {
+                      textPaint.color = Color.parseColor("#64748B")
+                      textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.ITALIC)
+                      textPaint.textSize = 21f
+                      val wm = profile.buildWatermarkText(dateStr)
+                      canvas.drawText(wm, W - margin - textPaint.measureText(wm), H - margin + 24f, textPaint)
+                  }
+
+                  return bmp
+              }
+
+              // =========================================================================
+              // HALAMAN 2: PRODUK PAKET DATA BEPS (2 KOLOM + SIDEBAR WARNA VERTIKAL)
+              // =========================================================================
+              private fun renderPage2PaketData(products: List<ProductItem>, profile: SalesProfile): Bitmap {
+                  val W = 2480
+                  val H = 3508
+                  val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
+                  val canvas = Canvas(bmp)
+                  canvas.drawColor(Color.WHITE)
+
+                  val margin = 44f
+                  val dateStr = SimpleDateFormat("dd-MMM-yyyy", Locale("id", "ID")).format(Date())
+                  val dataItems = products.filter { it.sheetTarget.contains("DATA", ignoreCase = true) }
+
+                  val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      color = Color.BLACK
+                      style = Paint.Style.STROKE
+                      strokeWidth = 2.2f
+                  }
+                  val thickDividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      color = Color.BLACK
+                      style = Paint.Style.STROKE
+                      strokeWidth = 6f
+                  }
+                  val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+                  val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
+
+                  // --- HEADER HITAM ATAS ---
+                  val headerTop = margin
+                  val headerH = 92f
+                  fillPaint.color = Color.BLACK
+                  canvas.drawRect(margin, headerTop, W - margin, headerTop + headerH, fillPaint)
+
+                  textPaint.color = Color.WHITE
+                  textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                  textPaint.textSize = 46f
+                  val title = "PRODUK PAKET DATA BEPS"
+                  canvas.drawText(title, margin + 28f, headerTop + 62f, textPaint)
+
+                  // Kotak Kontak Sales di Kanan Header
+                  val csBox = RectF(W - margin - 690f, headerTop + 14f, W - margin - 16f, headerTop + headerH - 14f)
+                  fillPaint.color = Color.WHITE
+                  canvas.drawRect(csBox, fillPaint)
+                  textPaint.color = Color.BLACK
+                  textPaint.textSize = 26f
+                  val csStr = "HUB : \${profile.salesName.uppercase()} (\${profile.salesPhone})"
+                  canvas.drawText(csStr, csBox.centerX() - textPaint.measureText(csStr) / 2f, csBox.centerY() + 9f, textPaint)
+
+                  data class SubGroupSpec(val subTitle: String, val items: List<ProductItem>)
+                  data class OperatorGroupSpec(
+                      val operatorLabel: String,
+                      val sidebarBg: Int,
+                      val sidebarFg: Int,
+                      val subGroups: List<SubGroupSpec>
+                  )
+
+                  fun buildOperatorSpec(opName: String, bg: Int, fg: Int, orderedSubTitles: List<String>): OperatorGroupSpec {
+                      val opItems = dataItems.filter { it.operator.equals(opName, ignoreCase = true) }
+                      val subs = orderedSubTitles.map { st ->
+                          SubGroupSpec(st, opItems.filter { it.category.equals(st, ignoreCase = true) })
+                      }.filter { it.items.isNotEmpty() }
+                      return OperatorGroupSpec(opName, bg, fg, subs)
+                  }
+
+                  val leftOperators = listOf(
+                      buildOperatorSpec(
+                          "INDOSAT OOREDOO", Color.parseColor("#FFD600"), Color.BLACK,
+                          listOf("INDOSAT FREEDOM UNLIMITED", "INDOSAT FREEDOM HARIAN AREA JABO", "INDOSAT FREEDOM INTERNET", "INDOSAT DATA 5G *NEW!!")
+                      ),
+                      buildOperatorSpec(
+                          "XL DATA", Color.parseColor("#00529B"), Color.WHITE,
+                          listOf("XL BULANAN (XTRA COMBO)", "XL FLEX MAX", "XL FLEX MINI")
+                      ),
+                      buildOperatorSpec(
+                          "AXIS DATA", Color.parseColor("#6A1B9A"), Color.WHITE,
+                          listOf("AXIS DATA AIGO MINI", "AXIS DATA BULANAN *NEW!!")
+                      )
+                  )
+
+                  val rightOperators = listOf(
+                      buildOperatorSpec(
+                          "TELKOMSEL", Color.parseColor("#D32F2F"), Color.WHITE,
+                          listOf("PAKET DATA JABO TELKOMSEL", "TELKOMSEL BULANAN JABO", "TELKOMSEL MINGGUAN JABO", "TELKOMSEL HARIAN JABO", "TELKOMSEL FLASH NASIONAL", "PAKET DATA BY.U *NEW!!")
+                      ),
+                      buildOperatorSpec(
+                          "TRI DATA", Color.parseColor("#1A237E"), Color.WHITE,
+                          listOf("TRI BULANAN (AON)", "TRI DATA HARIAN *NEW!!", "TRI BULANAN (HAPPY)", "TRI HAPPY 5G *NEW!!")
+                      ),
+                      buildOperatorSpec(
+                          "SMARTFREN", Color.parseColor("#D81B60"), Color.WHITE,
+                          listOf("SMART DATA HARIAN", "SMART DATA NONSTOP", "SMART DATA UNLIMITED")
+                      )
+                  )
+
+                  val tableTop = headerTop + headerH + 10f
+                  val footerH = 44f
+                  val tableBottom = H - margin - footerH
+                  val colHeaderH = 40f
+                  val halfW = (W - 2 * margin) / 2f
+
+                  fun drawDataHalf(isRight: Boolean, operators: List<OperatorGroupSpec>) {
+                      val x0 = if (isRight) margin + halfW else margin
+                      val x1 = x0 + halfW
+
+                      val oprW = 64f
+                      val codeW = 168f
+                      val priceW = 152f
+                      val descW = halfW - oprW - codeW - priceW
+
+                      // Header Kolom: OPR | KODE | HARGA | KETERANGAN
+                      fillPaint.color = Color.parseColor("#1E293B")
+                      canvas.drawRect(x0, tableTop, x1, tableTop + colHeaderH, fillPaint)
+                      canvas.drawRect(x0, tableTop, x0 + oprW, tableTop + colHeaderH, borderPaint)
+                      canvas.drawRect(x0 + oprW, tableTop, x0 + oprW + codeW, tableTop + colHeaderH, borderPaint)
+                      canvas.drawRect(x0 + oprW + codeW, tableTop, x0 + oprW + codeW + priceW, tableTop + colHeaderH, borderPaint)
+                      canvas.drawRect(x0 + oprW + codeW + priceW, tableTop, x1, tableTop + colHeaderH, borderPaint)
+
+                      textPaint.color = Color.WHITE
+                      textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                      textPaint.textSize = 21f
+                      canvas.drawText("OPR", x0 + (oprW - textPaint.measureText("OPR")) / 2f, tableTop + 28f, textPaint)
+                      canvas.drawText("KODE", x0 + oprW + (codeW - textPaint.measureText("KODE")) / 2f, tableTop + 28f, textPaint)
+                      canvas.drawText("HARGA", x0 + oprW + codeW + (priceW - textPaint.measureText("HARGA")) / 2f, tableTop + 28f, textPaint)
+                      canvas.drawText("KETERANGAN", x0 + oprW + codeW + priceW + (descW - textPaint.measureText("KETERANGAN")) / 2f, tableTop + 28f, textPaint)
+
+                      val totalSubHeaders = operators.sumOf { it.subGroups.size }
+                      val totalProductRows = operators.sumOf { op -> op.subGroups.sumOf { it.items.size } }
+                      val subHeaderH = 31f
+                      val bodyAvailH = (tableBottom - (tableTop + colHeaderH) - totalSubHeaders * subHeaderH).coerceAtLeast(400f)
+                      val rowH = (bodyAvailH / totalProductRows.coerceAtLeast(1)).coerceIn(24f, 44f)
+                      val fontSize = (rowH * 0.62f).coerceIn(17f, 24f)
+
+                      var curY = tableTop + colHeaderH
+
+                      for (op in operators) {
+                          if (op.subGroups.isEmpty()) continue
+                          val opStartY = curY
+
+                          for (sub in op.subGroups) {
+                              // Bar Sub-Kategori Hitam (hanya selebar KODE + HARGA + KETERANGAN di kanan sidebar OPR)
+                              fillPaint.color = Color.BLACK
+                              canvas.drawRect(x0 + oprW, curY, x1, curY + subHeaderH, fillPaint)
+                              canvas.drawRect(x0 + oprW, curY, x1, curY + subHeaderH, borderPaint)
+                              textPaint.color = Color.WHITE
+                              textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                              textPaint.textSize = 20f
+                              val subAreaW = halfW - oprW
+                              canvas.drawText(sub.subTitle, x0 + oprW + (subAreaW - textPaint.measureText(sub.subTitle)) / 2f, curY + 22f, textPaint)
+                              curY += subHeaderH
+
+                              for (item in sub.items) {
+                                  val rTop = curY
+                                  val rBot = rTop + rowH
+
+                                  canvas.drawRect(x0 + oprW, rTop, x0 + oprW + codeW, rBot, borderPaint)
+                                  canvas.drawRect(x0 + oprW + codeW, rTop, x0 + oprW + codeW + priceW, rBot, borderPaint)
+                                  canvas.drawRect(x0 + oprW + codeW + priceW, rTop, x1, rBot, borderPaint)
+
+                                  textPaint.color = Color.BLACK
+                                  textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                                  textPaint.textSize = fontSize
+                                  canvas.drawText(item.code, x0 + oprW + 10f, rTop + rowH * 0.72f, textPaint)
+
+                                  val pStr = formatPrice(item.price)
+                                  canvas.drawText(pStr, x0 + oprW + codeW + priceW - 12f - textPaint.measureText(pStr), rTop + rowH * 0.72f, textPaint)
+
+                                  textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                                  val descEllipsized = TextUtils.ellipsize(item.description, textPaint, descW - 18f, TextUtils.TruncateAt.END).toString()
+                                  canvas.drawText(descEllipsized, x0 + oprW + codeW + priceW + 10f, rTop + rowH * 0.72f, textPaint)
+
+                                  curY = rBot
+                              }
+                          }
+
+                          val opEndY = curY
+                          // Sidebar Vertikal Berwarna di sisi kiri (OPR)
+                          fillPaint.color = op.sidebarBg
+                          canvas.drawRect(x0, opStartY, x0 + oprW, opEndY, fillPaint)
+                          canvas.drawRect(x0, opStartY, x0 + oprW, opEndY, borderPaint)
+
+                          canvas.save()
+                          val centerX = x0 + oprW / 2f
+                          val centerY = (opStartY + opEndY) / 2f
+                          canvas.rotate(-90f, centerX, centerY)
+                          textPaint.color = op.sidebarFg
+                          textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                          textPaint.textSize = 28f
+                          val labelW = textPaint.measureText(op.operatorLabel)
+                          canvas.drawText(op.operatorLabel, centerX - labelW / 2f, centerY + 10f, textPaint)
+                          canvas.restore()
+                      }
+                  }
+
+                  drawDataHalf(isRight = false, operators = leftOperators)
+                  drawDataHalf(isRight = true, operators = rightOperators)
+
+                  // Garis pembatas vertikal tebal di tengah A4
+                  canvas.drawLine(margin + halfW, tableTop, margin + halfW, tableBottom, thickDividerPaint)
+
+                  // Footer & Watermark kroscek
+                  textPaint.color = Color.parseColor("#334155")
+                  textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                  textPaint.textSize = 20f
+                  canvas.drawText("*Harga sewaktu-waktu dapat berubah tanpa pemberitahuan terlebih dahulu.", margin, H - margin + 22f, textPaint)
+
+                  if (profile.showWatermark) {
+                      textPaint.color = Color.parseColor("#64748B")
+                      textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.ITALIC)
+                      val wm = profile.buildWatermarkText(dateStr)
+                      canvas.drawText(wm, W - margin - textPaint.measureText(wm), H - margin + 22f, textPaint)
+                  }
+
+                  return bmp
+              }
+          }
+          EOF
+
+          # 3. Sinkronkan AboutActivity & activity_about.xml
           cat << 'EOF' > app/src/main/res/layout/activity_about.xml
           <?xml version="1.0" encoding="utf-8"?>
           <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
@@ -556,10 +1294,10 @@ jobs:
                   binding.tvOwner.text = "Developer / Owner: MasTiwul"
                   binding.tvVersion.text = "Versi: ${BuildConfig.VERSION_NAME} (Build #${BuildConfig.VERSION_CODE})"
                   binding.tvChangelog.text = """
-                      • Auto-version build via GitHub Actions
-                      • Baca file Excel mentah langsung dari assets/ terkunci per Kode Produk
-                      • Edit harga, keterangan paket & identitas sales
-                      • Ekspor brosur 1 lembar A4 HD (JPG 300 DPI & PDF) dengan watermark kroscek
+                      • Ekspor 2 Lembar A4 Portrait HD (300 DPI) persis tata letak Excel mentah:
+                        - Lembar 1: BEPS RELOAD (3 Kolom Pulsa Promo, Saldo Driver/E-Wallet, PPOB & Kontak Sales)
+                        - Lembar 2: PRODUK PAKET DATA BEPS (2 Kolom + Sidebar Warna Vertikal per Operator)
+                      • Ekspor PDF multi-halaman (2 halaman A4) & JPG otomatis tersimpan ke Galeri
                   """.trimIndent()
               }
           }
