@@ -461,6 +461,10 @@ jobs:
 
                       for (sIndex in 0 until workbook.numberOfSheets) {
                           val sheet = workbook.getSheetAt(sIndex)
+                          sheet.fitToPage = true
+                          sheet.printSetup.fitWidth = 1
+                          sheet.printSetup.fitHeight = 0
+
                           for (rIndex in 0..sheet.lastRowNum) {
                               val row = sheet.getRow(rIndex) ?: continue
                               for (cIndex in 0 until row.lastCellNum) {
@@ -648,7 +652,8 @@ jobs:
           import java.text.SimpleDateFormat
           import java.util.Date
           import java.util.Locale
-          import kotlin.math.abs
+          import kotlin.math.max
+          import kotlin.math.min
 
           data class DualExportResult(
               val frontFile: File,
@@ -710,6 +715,8 @@ jobs:
                       put("salesName", safeName)
                       put("salesPhone", profile.salesPhone)
                       put("filePrefix", "BROSUR_BEPS")
+                      put("frontPaperSize", "A4")
+                      put("backPaperSize", "A3")
                   }.toString()
 
                   val responseJson = postJson(endpointUrl, payload)
@@ -893,10 +900,6 @@ jobs:
                   return primaryFile to "$folderLabel/BrosurOnTheGo/$displayName"
               }
 
-              /**
-               * Render halaman PDF ke JPG lalu potong otomatis bingkai luar yang seragam/gelap
-               * dan sisakan margin tipis yang rapi.
-               */
               private fun renderFirstPagePdfToJpg(pdfFile: File, outJpg: File) {
                   val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
                   val renderer = PdfRenderer(pfd)
@@ -912,7 +915,7 @@ jobs:
                   renderer.close()
                   pfd.close()
 
-                  val finalBitmap = autoCropOuterFrame(rawBitmap, paddingPx = 16)
+                  val finalBitmap = autoCropDarkOrUniformOuterBorder(rawBitmap, marginPx = 12)
                   if (finalBitmap !== rawBitmap) {
                       rawBitmap.recycle()
                   }
@@ -923,74 +926,74 @@ jobs:
                   finalBitmap.recycle()
               }
 
-              private fun autoCropOuterFrame(src: Bitmap, paddingPx: Int): Bitmap {
+              private fun autoCropDarkOrUniformOuterBorder(src: Bitmap, marginPx: Int): Bitmap {
                   val w = src.width
                   val h = src.height
-                  if (w < 40 || h < 40) return src
+                  if (w < 60 || h < 60) return src
 
-                  val bgColor = src.getPixel(2, 2)
-                  val tolerance = 34
-
-                  fun isSimilarToBorder(pixel: Int): Boolean {
-                      val dr = abs(Color.red(pixel) - Color.red(bgColor))
-                      val dg = abs(Color.green(pixel) - Color.green(bgColor))
-                      val db = abs(Color.blue(pixel) - Color.blue(bgColor))
-                      return dr <= tolerance && dg <= tolerance && db <= tolerance
+                  fun isRichOrBrightPixel(px: Int): Boolean {
+                      val r = Color.red(px)
+                      val g = Color.green(px)
+                      val b = Color.blue(px)
+                      val maxC = max(r, max(g, b))
+                      val minC = min(r, min(g, b))
+                      val chroma = maxC - minC
+                      val lum = (0.299 * r + 0.587 * g + 0.114 * b)
+                      return chroma > 22 || lum > 155.0
                   }
+
+                  val stepX = (w / 160).coerceAtLeast(1)
+                  val stepY = (h / 160).coerceAtLeast(1)
 
                   var top = 0
                   while (top < h / 3) {
-                      var nonBg = 0
-                      val step = (w / 120).coerceAtLeast(1)
-                      for (x in 0 until w step step) {
-                          if (!isSimilarToBorder(src.getPixel(x, top))) nonBg++
+                      var active = 0
+                      for (x in 0 until w step stepX) {
+                          if (isRichOrBrightPixel(src.getPixel(x, top))) active++
                       }
-                      if (nonBg >= 4) break
+                      if (active >= 6) break
                       top++
                   }
 
                   var bottom = h - 1
                   while (bottom > (h * 2) / 3) {
-                      var nonBg = 0
-                      val step = (w / 120).coerceAtLeast(1)
-                      for (x in 0 until w step step) {
-                          if (!isSimilarToBorder(src.getPixel(x, bottom))) nonBg++
+                      var active = 0
+                      for (x in 0 until w step stepX) {
+                          if (isRichOrBrightPixel(src.getPixel(x, bottom))) active++
                       }
-                      if (nonBg >= 4) break
+                      if (active >= 6) break
                       bottom--
                   }
 
                   var left = 0
                   while (left < w / 3) {
-                      var nonBg = 0
-                      val step = (h / 120).coerceAtLeast(1)
-                      for (y in 0 until h step step) {
-                          if (!isSimilarToBorder(src.getPixel(left, y))) nonBg++
+                      var active = 0
+                      for (y in 0 until h step stepY) {
+                          if (isRichOrBrightPixel(src.getPixel(left, y))) active++
                       }
-                      if (nonBg >= 4) break
+                      if (active >= 6) break
                       left++
                   }
 
                   var right = w - 1
                   while (right > (w * 2) / 3) {
-                      var nonBg = 0
-                      val step = (h / 120).coerceAtLeast(1)
-                      for (y in 0 until h step step) {
-                          if (!isSimilarToBorder(src.getPixel(right, y))) nonBg++
+                      var active = 0
+                      for (y in 0 until h step stepY) {
+                          if (isRichOrBrightPixel(src.getPixel(right, y))) active++
                       }
-                      if (nonBg >= 4) break
+                      if (active >= 6) break
                       right--
                   }
 
-                  val cropLeft = (left - paddingPx).coerceIn(0, w - 2)
-                  val cropTop = (top - paddingPx).coerceIn(0, h - 2)
-                  val cropRight = (right + paddingPx).coerceIn(cropLeft + 1, w - 1)
-                  val cropBottom = (bottom + paddingPx).coerceIn(cropTop + 1, h - 1)
+                  val cropLeft = (left - marginPx).coerceIn(0, w - 2)
+                  val cropTop = (top - marginPx).coerceIn(0, h - 2)
+                  val cropRight = (right + marginPx).coerceIn(cropLeft + 1, w - 1)
+                  val cropBottom = (bottom + marginPx).coerceIn(cropTop + 1, h - 1)
 
                   val cropW = (cropRight - cropLeft + 1).coerceAtLeast(1)
                   val cropH = (cropBottom - cropTop + 1).coerceAtLeast(1)
 
-                  if (cropW >= w - 4 && cropH >= h - 4) return src
+                  if (cropW >= w - 6 && cropH >= h - 6) return src
                   return Bitmap.createBitmap(src, cropLeft, cropTop, cropW, cropH)
               }
 
@@ -1640,6 +1643,7 @@ jobs:
                           No. Sales  : ${salesProfile.salesPhone}
                           CS Lock    : ${ExcelBrochureManager.CS_NUMBER_DASH}
                           WA Center  : ${ExcelBrochureManager.WA_CENTER_DASH}
+                          Kertas     : MODEL1 = A4 • DATA = A3
                           Total Item : ${allProducts.size} produk (${changedItems.size} diubah)
 
                           DAFTAR PERUBAHAN:
@@ -2111,9 +2115,10 @@ jobs:
                   binding.tvOwner.text = "Developer / Owner: MasTiwul"
                   binding.tvVersion.text = "Versi: ${BuildConfig.VERSION_NAME} (Build #${BuildConfig.VERSION_CODE})"
                   binding.tvChangelog.text = """
-                      • Potong otomatis bingkai luar JPG dengan margin tipis rapi
+                      • MODEL1 ukuran A4 & DATA ukuran A3
                       • CS (0858-1314-1516) & WA Center (0857-1719-2021) dikunci tetap
                       • Tombol Preview untuk kroscek sebelum download JPG/PDF
+                      • Simpan ke Documents/BrosurOnTheGo & Download/BrosurOnTheGo tanpa auto-open
                       • Menu Histori rapi dan bisa diklik langsung untuk membuka file
                   """.trimIndent()
               }
