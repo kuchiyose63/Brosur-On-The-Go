@@ -22,7 +22,7 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Configure Gradle project & required resources
+      - name: Step 1 - Configure Gradle project & resources
         run: |
           cat << 'EOF' > settings.gradle.kts
           pluginManagement {
@@ -141,7 +141,7 @@ jobs:
           }
           EOF
 
-      - name: Apply Google Drive renderer flow, sub-heading filter & 2-file separate export
+      - name: Step 2 - Prepare folders & write Excel & Export classes
         run: |
           mkdir -p app/src/main/java/com/mastiwul/brosursales/auth
           mkdir -p app/src/main/java/com/mastiwul/brosursales/about
@@ -159,7 +159,6 @@ jobs:
           find app/src/main/java -type f -name "BrochureExporter.kt" ! -path "*/export/BrochureExporter.kt" -delete
           find app/src/main/java -type f -name "ProductPriceAdapter.kt" ! -path "*/ui/ProductPriceAdapter.kt" -delete
 
-          # 1. ExcelBrochureManager: WA Center 0857-1719-2021 dikunci aman dari perubahan nomor sales
           cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/excel/ExcelBrochureManager.kt
           package com.mastiwul.brosursales.excel
 
@@ -442,10 +441,6 @@ jobs:
                   return updated
               }
 
-              /**
-               * Mengganti hanya value harga, keterangan, nama sales, dan nomor HP sales.
-               * WA Center (0857-1719-2021 / 085717192021) dikunci terlebih dahulu agar tidak pernah tersentuh.
-               */
               fun exportUpdatedExcelFromRaw(
                   rawAssetName: String,
                   outputFile: File,
@@ -611,7 +606,6 @@ jobs:
           }
           EOF
 
-          # 2. BrochureExporter: Simpan ke Documents/BrosurOnTheGo & Download/BrosurOnTheGo + kanvas JPG sesuai ukuran halaman PDF + histori
           cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/export/BrochureExporter.kt
           package com.mastiwul.brosursales.export
 
@@ -850,7 +844,6 @@ jobs:
                   }
                   val primaryFile = File(targetFolder, displayName).apply { writeBytes(bytes) }
 
-                  // Salin juga ke folder pasangan (Documents <-> Download) agar mudah ditemukan di My Documents / Download
                   val secondaryFolder = if (primaryPublicDir == Environment.DIRECTORY_DOCUMENTS) {
                       getDownloadsDir()
                   } else {
@@ -885,9 +878,6 @@ jobs:
                   return primaryFile to "$folderLabel/BrosurOnTheGo/$displayName"
               }
 
-              /**
-               * Kanvas JPG mengikuti dimensi asli halaman PDF (tanpa rasio paksa atau latar putih tambahan di luar halaman)
-               */
               private fun renderFirstPagePdfToJpg(pdfFile: File, outJpg: File) {
                   val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
                   val renderer = PdfRenderer(pfd)
@@ -933,7 +923,8 @@ jobs:
           }
           EOF
 
-          # 3. Adapter & Layout Item Produk
+      - name: Step 3 - Write layouts, UI adapter & activities
+        run: |
           cat << 'EOF' > app/src/main/res/layout/item_product_price.xml
           <?xml version="1.0" encoding="utf-8"?>
           <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
@@ -1126,7 +1117,6 @@ jobs:
           }
           EOF
 
-          # 4. Layout & MainActivity: Menu Histori, Preview langsung, simpan Documents/Download & auto-open saat sukses render
           cat << 'EOF' > app/src/main/res/layout/activity_main.xml
           <?xml version="1.0" encoding="utf-8"?>
           <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
@@ -1336,6 +1326,7 @@ jobs:
           import android.os.Bundle
           import android.text.Editable
           import android.text.TextWatcher
+          import android.util.TypedValue
           import android.view.View
           import android.widget.AdapterView
           import android.widget.ArrayAdapter
@@ -1647,7 +1638,7 @@ jobs:
                           2. ${res.backFile.name}
                           Path: ${res.backDisplayPath}
                       """.trimIndent()
-                      textSize = 12sp
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                   }
                   container.addView(tvPaths)
 
@@ -1825,7 +1816,6 @@ jobs:
           }
           EOF
 
-          # 5. SalesEditActivity & AboutActivity & Manifest
           cat << 'EOF' > app/src/main/java/com/mastiwul/brosursales/ui/SalesEditActivity.kt
           package com.mastiwul.brosursales.ui
 
@@ -1954,17 +1944,15 @@ jobs:
             fi
           fi
 
-      - name: Ensure gradlew wrapper exists
+      - name: Step 4 - Ensure gradlew wrapper & build APK
         run: |
           if [ ! -f ./gradlew ]; then
             gradle wrapper --gradle-version 8.7 --distribution-type bin
           fi
           chmod +x gradlew
+          ./gradlew :app:assembleDebug --stacktrace
 
-      - name: Build Debug APK (Auto Version)
-        run: ./gradlew :app:assembleDebug --stacktrace
-
-      - name: Upload APK Artifact
+      - name: Step 5 - Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Brosur-On-The-Go-v1.0.${{ github.run_number }}-APK
