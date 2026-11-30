@@ -22,7 +22,7 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Configure Gradle project files
+      - name: Configure Gradle project & required resources
         run: |
           cat << 'EOF' > settings.gradle.kts
           pluginManagement {
@@ -55,6 +55,15 @@ jobs:
           android.useAndroidX=true
           kotlin.code.style=official
           android.nonTransitiveRClass=true
+          android.suppressUnsupportedCompileSdk=35
+          EOF
+
+          mkdir -p app/src/main/res/values
+          cat << 'EOF' > app/src/main/res/values/strings.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Brosur On The Go</string>
+          </resources>
           EOF
 
           mkdir -p app
@@ -89,6 +98,7 @@ jobs:
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
               }
+
               kotlinOptions {
                   jvmTarget = "17"
               }
@@ -117,9 +127,6 @@ jobs:
               implementation("org.apache.xmlbeans:xmlbeans:5.1.1")
           }
           EOF
-
-          echo "=== Files in app/ ==="
-          ls -la app/
 
       - name: Ensure gradlew wrapper exists
         run: |
