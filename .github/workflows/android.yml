@@ -448,10 +448,6 @@ jobs:
                   return updated
               }
 
-              /**
-               * Mengganti hanya value harga, keterangan, nama sales, dan nomor HP sales.
-               * WA Center (0857-1719-2021) dan CS (0858-1314-1516) dikunci terlebih dahulu agar tidak pernah berubah.
-               */
               fun exportUpdatedExcelFromRaw(
                   rawAssetName: String,
                   outputFile: File,
@@ -629,6 +625,7 @@ jobs:
           import android.content.ContentValues
           import android.content.Context
           import android.graphics.Bitmap
+          import android.graphics.Color
           import android.graphics.pdf.PdfRenderer
           import android.os.Build
           import android.os.Environment
@@ -651,6 +648,7 @@ jobs:
           import java.text.SimpleDateFormat
           import java.util.Date
           import java.util.Locale
+          import kotlin.math.abs
 
           data class DualExportResult(
               val frontFile: File,
@@ -895,6 +893,10 @@ jobs:
                   return primaryFile to "$folderLabel/BrosurOnTheGo/$displayName"
               }
 
+              /**
+               * Render halaman PDF ke JPG lalu potong otomatis bingkai luar yang seragam/gelap
+               * dan sisakan margin tipis yang rapi.
+               */
               private fun renderFirstPagePdfToJpg(pdfFile: File, outJpg: File) {
                   val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
                   val renderer = PdfRenderer(pfd)
@@ -904,15 +906,92 @@ jobs:
                   val width = (page.width * scale).toInt().coerceAtLeast(1)
                   val height = (page.height * scale).toInt().coerceAtLeast(1)
 
-                  val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                  page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                  FileOutputStream(outJpg).use { out ->
-                      bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
-                  }
-                  bitmap.recycle()
+                  val rawBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                  page.render(rawBitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
                   page.close()
                   renderer.close()
                   pfd.close()
+
+                  val finalBitmap = autoCropOuterFrame(rawBitmap, paddingPx = 16)
+                  if (finalBitmap !== rawBitmap) {
+                      rawBitmap.recycle()
+                  }
+
+                  FileOutputStream(outJpg).use { out ->
+                      finalBitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
+                  }
+                  finalBitmap.recycle()
+              }
+
+              private fun autoCropOuterFrame(src: Bitmap, paddingPx: Int): Bitmap {
+                  val w = src.width
+                  val h = src.height
+                  if (w < 40 || h < 40) return src
+
+                  val bgColor = src.getPixel(2, 2)
+                  val tolerance = 34
+
+                  fun isSimilarToBorder(pixel: Int): Boolean {
+                      val dr = abs(Color.red(pixel) - Color.red(bgColor))
+                      val dg = abs(Color.green(pixel) - Color.green(bgColor))
+                      val db = abs(Color.blue(pixel) - Color.blue(bgColor))
+                      return dr <= tolerance && dg <= tolerance && db <= tolerance
+                  }
+
+                  var top = 0
+                  while (top < h / 3) {
+                      var nonBg = 0
+                      val step = (w / 120).coerceAtLeast(1)
+                      for (x in 0 until w step step) {
+                          if (!isSimilarToBorder(src.getPixel(x, top))) nonBg++
+                      }
+                      if (nonBg >= 4) break
+                      top++
+                  }
+
+                  var bottom = h - 1
+                  while (bottom > (h * 2) / 3) {
+                      var nonBg = 0
+                      val step = (w / 120).coerceAtLeast(1)
+                      for (x in 0 until w step step) {
+                          if (!isSimilarToBorder(src.getPixel(x, bottom))) nonBg++
+                      }
+                      if (nonBg >= 4) break
+                      bottom--
+                  }
+
+                  var left = 0
+                  while (left < w / 3) {
+                      var nonBg = 0
+                      val step = (h / 120).coerceAtLeast(1)
+                      for (y in 0 until h step step) {
+                          if (!isSimilarToBorder(src.getPixel(left, y))) nonBg++
+                      }
+                      if (nonBg >= 4) break
+                      left++
+                  }
+
+                  var right = w - 1
+                  while (right > (w * 2) / 3) {
+                      var nonBg = 0
+                      val step = (h / 120).coerceAtLeast(1)
+                      for (y in 0 until h step step) {
+                          if (!isSimilarToBorder(src.getPixel(right, y))) nonBg++
+                      }
+                      if (nonBg >= 4) break
+                      right--
+                  }
+
+                  val cropLeft = (left - paddingPx).coerceIn(0, w - 2)
+                  val cropTop = (top - paddingPx).coerceIn(0, h - 2)
+                  val cropRight = (right + paddingPx).coerceIn(cropLeft + 1, w - 1)
+                  val cropBottom = (bottom + paddingPx).coerceIn(cropTop + 1, h - 1)
+
+                  val cropW = (cropRight - cropLeft + 1).coerceAtLeast(1)
+                  val cropH = (cropBottom - cropTop + 1).coerceAtLeast(1)
+
+                  if (cropW >= w - 4 && cropH >= h - 4) return src
+                  return Bitmap.createBitmap(src, cropLeft, cropTop, cropW, cropH)
               }
 
               private fun postJson(targetUrl: String, jsonBody: String): String {
@@ -2032,9 +2111,9 @@ jobs:
                   binding.tvOwner.text = "Developer / Owner: MasTiwul"
                   binding.tvVersion.text = "Versi: ${BuildConfig.VERSION_NAME} (Build #${BuildConfig.VERSION_CODE})"
                   binding.tvChangelog.text = """
-                      • CS (0858-1314-1516) & WA Center (0857-1719-2021) dikunci tetap saat ganti nomor sales
+                      • Potong otomatis bingkai luar JPG dengan margin tipis rapi
+                      • CS (0858-1314-1516) & WA Center (0857-1719-2021) dikunci tetap
                       • Tombol Preview untuk kroscek sebelum download JPG/PDF
-                      • Simpan ke Documents/BrosurOnTheGo & Download/BrosurOnTheGo tanpa auto-open
                       • Menu Histori rapi dan bisa diklik langsung untuk membuka file
                   """.trimIndent()
               }
